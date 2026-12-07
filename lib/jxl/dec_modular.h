@@ -125,6 +125,17 @@ class ModularFrameDecoder {
                           PassesDecoderState* dec_state, jxl::ThreadPool* pool,
                           bool inplace);
   bool have_dc() const { return have_something; }
+  bool HasDCChannels() const {
+    for (size_t c = full_image.nb_meta_channels; c < full_image.channel.size();
+         c++) {
+      const Channel& fc = full_image.channel[c];
+      if ((fc.w > frame_dim.group_dim || fc.h > frame_dim.group_dim) &&
+          std::min(fc.hshift, fc.vshift) >= 3) {
+        return true;
+      }
+    }
+    return false;
+  }
   void MaybeDropFullImage();
   bool UsesFullImage() const { return use_full_image; }
   JxlMemoryManager* memory_manager() const { return memory_manager_; }

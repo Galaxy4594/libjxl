@@ -585,22 +585,20 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
   std::fill(section_status, section_status + num, SectionStatus::kSkipped);
   size_t dc_global_sec = num;
   size_t ac_global_sec = num;
+  const size_t num_groups = frame_dim_.num_groups;
+  const size_t num_passes = frame_header_.passes.num_passes;
   std::vector<size_t> dc_group_sec(frame_dim_.num_dc_groups, num);
-  std::vector<std::vector<size_t>> ac_group_sec(
-      frame_dim_.num_groups,
-      std::vector<size_t>(frame_header_.passes.num_passes, num));
+  std::vector<size_t> ac_group_sec(num_groups * num_passes, num);
   // This keeps track of the number of ac passes we want to process during this
   // call of ProcessSections.
-  std::vector<size_t> desired_num_ac_passes(frame_dim_.num_groups);
-  bool single_section =
-      frame_dim_.num_groups == 1 && frame_header_.passes.num_passes == 1;
+  std::vector<size_t> desired_num_ac_passes(num_groups);
+  bool single_section = num_groups == 1 && num_passes == 1;
   if (single_section) {
     JXL_ENSURE(num == 1);
     JXL_ENSURE(sections[0].id == 0);
     if (processed_section_[0] == JXL_FALSE) {
       processed_section_[0] = JXL_TRUE;
-      ac_group_sec[0].resize(1);
-      dc_global_sec = ac_global_sec = dc_group_sec[0] = ac_group_sec[0][0] = 0;
+      dc_global_sec = ac_global_sec = dc_group_sec[0] = ac_group_sec[0] = 0;
       desired_num_ac_passes[0] = 1;
     } else {
       section_status[0] = SectionStatus::kDuplicate;
@@ -621,22 +619,21 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
         ac_global_sec = i;
       } else {
         size_t ac_idx = sections[i].id - ac_global_index - 1;
-        size_t acg = ac_idx % frame_dim_.num_groups;
-        size_t acp = ac_idx / frame_dim_.num_groups;
-        if (acp >= frame_header_.passes.num_passes) {
+        size_t acg = ac_idx % num_groups;
+        size_t acp = ac_idx / num_groups;
+        if (acp >= num_passes) {
           return JXL_FAILURE("Invalid section ID");
         }
-        ac_group_sec[acg][acp] = i;
+        ac_group_sec[acg * num_passes + acp] = i;
       }
       processed_section_[sections[i].id] = JXL_TRUE;
     }
     // Count number of new passes per group.
-    for (size_t g = 0; g < ac_group_sec.size(); g++) {
+    for (size_t g = 0; g < num_groups; g++) {
       size_t j = 0;
-      for (; j + decoded_passes_per_ac_group_[g] <
-             frame_header_.passes.num_passes;
-           j++) {
-        if (ac_group_sec[g][j + decoded_passes_per_ac_group_[g]] == num) {
+      const size_t base = g * num_passes;
+      for (; j + decoded_passes_per_ac_group_[g] < num_passes; j++) {
+        if (ac_group_sec[base + j + decoded_passes_per_ac_group_[g]] == num) {
           break;
         }
       }
@@ -663,9 +660,18 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
       }
       return true;
     };
-    JXL_RETURN_IF_ERROR(RunOnPool(pool_, 0, dc_group_sec.size(),
-                                  ThreadPool::NoInit, process_section,
-                                  "DecodeDCGroup"));
+    const bool trivial_modular_dc =
+        frame_header_.encoding == FrameEncoding::kModular &&
+        !modular_frame_decoder_.HasDCChannels();
+    if (trivial_modular_dc || dc_group_sec.size() <= 1) {
+      for (size_t i = 0; i < dc_group_sec.size(); i++) {
+        JXL_RETURN_IF_ERROR(process_section(i, 0));
+      }
+    } else {
+      JXL_RETURN_IF_ERROR(RunOnPool(pool_, 0, dc_group_sec.size(),
+                                    ThreadPool::NoInit, process_section,
+                                    "DecodeDCGroup"));
+    }
   }
 
   if (!HasDcGroupToDecode() && !finalized_dc_) {
@@ -693,7 +699,7 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
   if (progressive_detail_ >= JxlProgressiveDetail::kLastPasses) {
     // Mark that we only want the next progression pass.
     size_t target_complete_passes = NextNumPassesToPause();
-    for (size_t i = 0; i < ac_group_sec.size(); i++) {
+    for (size_t i = 0; i < num_groups; i++) {
       desired_num_ac_passes[i] =
           std::min(desired_num_ac_passes[i],
                    target_complete_passes - decoded_passes_per_ac_group_[i]);
@@ -702,7 +708,7 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
 
   if (decoded_ac_global_) {
     // Mark all the AC groups that we received as not complete yet.
-    for (size_t i = 0; i < ac_group_sec.size(); i++) {
+    for (size_t i = 0; i < num_groups; i++) {
       if (desired_num_ac_passes[i] != 0) {
         dec_state_->render_pipeline->ClearDone(i);
       }
@@ -713,30 +719,33 @@ Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num,
           PrepareStorage(num_threads, decoded_passes_per_ac_group_.size()));
       return true;
     };
-    const auto process_group = [this, &ac_group_sec, &desired_num_ac_passes,
-                                &num, &sections, &section_status](
-                                   size_t g, size_t thread) -> Status {
+    const auto process_group = [this, &ac_group_sec, num_passes,
+                                &desired_num_ac_passes, &num, &sections,
+                                &section_status](size_t g,
+                                                 size_t thread) -> Status {
       if (desired_num_ac_passes[g] == 0) {
         // no new AC pass, nothing to do
         return true;
       }
       size_t first_pass = decoded_passes_per_ac_group_[g];
+      const size_t base = g * num_passes;
       PassesReaders readers = {};
       for (size_t i = 0; i < desired_num_ac_passes[g]; i++) {
-        JXL_ENSURE(ac_group_sec[g][first_pass + i] != num);
-        readers[i] = sections[ac_group_sec[g][first_pass + i]].br;
+        const size_t sec_idx = ac_group_sec[base + first_pass + i];
+        JXL_ENSURE(sec_idx != num);
+        readers[i] = sections[sec_idx].br;
       }
       JXL_RETURN_IF_ERROR(ProcessACGroup(
           g, readers, desired_num_ac_passes[g], GetStorageLocation(thread, g),
           /*force_draw=*/false, /*dc_only=*/false));
       for (size_t i = 0; i < desired_num_ac_passes[g]; i++) {
-        section_status[ac_group_sec[g][first_pass + i]] = SectionStatus::kDone;
+        section_status[ac_group_sec[base + first_pass + i]] =
+            SectionStatus::kDone;
       }
       return true;
     };
-    JXL_RETURN_IF_ERROR(RunOnPool(pool_, 0, ac_group_sec.size(),
-                                  prepare_storage, process_group,
-                                  "DecodeGroup"));
+    JXL_RETURN_IF_ERROR(RunOnPool(pool_, 0, num_groups, prepare_storage,
+                                  process_group, "DecodeGroup"));
   }
 
   MarkSections(sections, num, section_status);
