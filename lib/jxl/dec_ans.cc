@@ -201,6 +201,7 @@ Status DecodeANSCodes(JxlMemoryManager* memory_manager,
   if (result->use_prefix_code) {
     JXL_ENSURE(max_alphabet_size <= 1 << PREFIX_MAX_BITS);
     result->huffman_data.resize(num_histograms);
+    result->fast_huff000.clear();
     std::vector<uint16_t> alphabet_sizes(num_histograms);
     for (size_t c = 0; c < num_histograms; c++) {
       alphabet_sizes[c] = DecodeVarLenUint16(in) + 1;
@@ -227,6 +228,38 @@ Status DecodeANSCodes(JxlMemoryManager* memory_manager,
         if (h.bits <= kHuffmanTableBits) {
           result->UpdateMaxNumBits(c, h.value);
         }
+      }
+    }
+    if (result->lz77.enabled) {
+      result->fast_huff000.resize(num_histograms);
+      const size_t table_size = 1u << kHuffmanTableBits;
+      const uint32_t lz77_thresh = result->lz77.min_symbol;
+      for (size_t c = 0; c < num_histograms; c++) {
+        const HybridUintConfig& cfg = result->uint_config[c];
+        if (cfg.split_exponent != 0 || cfg.msb_in_token != 0 ||
+            cfg.lsb_in_token != 0) {
+          continue;
+        }
+        const auto& htable = result->huffman_data[c].table_;
+        if (htable.size() < table_size) continue;
+        FastHuff000Table& ft = result->fast_huff000[c];
+        uint8_t max_bits = 0;
+        for (size_t i = 0; i < table_size; i++) {
+          const HuffmanCode& h = htable[i];
+          if (h.bits > kHuffmanTableBits || h.value >= lz77_thresh ||
+              h.value > 30) {
+            ft.entries[i] = {0, 0, 0, 1, 0};
+          } else {
+            uint32_t tok = h.value;
+            uint8_t extra = tok > 0 ? static_cast<uint8_t>(tok - 1) : 0;
+            uint32_t base = tok > 0 ? (uint32_t{1} << extra) : 0;
+            uint8_t total = static_cast<uint8_t>(h.bits + extra);
+            ft.entries[i] = {base, h.bits, total, 0, 0};
+            if (total > max_bits) max_bits = total;
+          }
+        }
+        ft.max_total_bits = max_bits;
+        ft.valid = true;
       }
     }
   } else {
@@ -396,6 +429,8 @@ ANSSymbolReader::ANSSymbolReader(const ANSCode* code,
                                  AlignedMemory&& lz77_window_storage)
     : alias_tables_(code->alias_tables.address<AliasTable::Entry>()),
       huffman_data_(code->huffman_data.data()),
+      fast_huff000_(code->fast_huff000.empty() ? nullptr
+                                               : code->fast_huff000.data()),
       use_prefix_code_(code->use_prefix_code),
       configs(code->uint_config.data()),
       lz77_window_storage_(std::move(lz77_window_storage)) {

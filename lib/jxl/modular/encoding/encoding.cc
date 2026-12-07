@@ -242,7 +242,203 @@ Status DecodeModularChannelMAANS(
       pixel_type_w sv = UnpackSigned(v);
       const size_t w = channel.w;
       const size_t h = channel.h;
-      // Row 0: top == topleft == left.
+      const FastHuff000Table *fast_tbl = reader->GetFastHuff000(ctx_id);
+      if (fast_tbl != nullptr) {
+        const FastHuff000Entry *JXL_RESTRICT fast_entries = fast_tbl->entries;
+        const uint8_t max_total_bits = fast_tbl->max_total_bits;
+        BitReader::FastState bs = br->SaveFastState();
+        auto refill_fast = [&]() {
+          if (JXL_LIKELY(bs.next_byte <= bs.end_minus_8)) {
+            bs.buf |= LoadLE64(bs.next_byte) << bs.bits_in_buf;
+            bs.next_byte += (63 - bs.bits_in_buf) >> 3;
+            bs.bits_in_buf |= 56;
+          } else {
+            br->LoadFastState(bs);
+            br->Refill();
+            bs = br->SaveFastState();
+          }
+        };
+        auto decode_special = [&]() {
+          br->LoadFastState(bs);
+          reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &v, &run);
+          sv = UnpackSigned(v);
+          bs = br->SaveFastState();
+        };
+        auto decode_single = [&]() {
+          refill_fast();
+          const FastHuff000Entry &e = fast_entries[bs.buf & 0xFFu];
+          if (JXL_UNLIKELY(e.is_special)) {
+            decode_special();
+          } else {
+            const uint32_t base = e.base;
+            const uint32_t mask = base ? (base - 1u) : 0u;
+            const uint32_t val =
+                base | (static_cast<uint32_t>(bs.buf >> e.huff_bits) & mask);
+            bs.buf >>= e.total_bits;
+            bs.bits_in_buf -= e.total_bits;
+            v = val;
+            sv = UnpackSigned(val);
+          }
+        };
+
+        constexpr size_t kRowChunk = 256;
+        int32_t res_buf[kRowChunk];
+        auto decode_batch = [&](size_t chunk_len) -> size_t {
+          size_t count = 0;
+          uint32_t last_v = v;
+          auto step = [&](size_t idx) -> bool {
+            const FastHuff000Entry &e = fast_entries[bs.buf & 0xFFu];
+            if (JXL_UNLIKELY(e.is_special)) return false;
+            const uint32_t base = e.base;
+            const uint32_t mask = base ? (base - 1u) : 0u;
+            const uint32_t val =
+                base | (static_cast<uint32_t>(bs.buf >> e.huff_bits) & mask);
+            bs.buf >>= e.total_bits;
+            bs.bits_in_buf -= e.total_bits;
+            last_v = val;
+            res_buf[idx] = UnpackSigned(val);
+            return true;
+          };
+          if (max_total_bits <= 18) {
+            while (count + 3 <= chunk_len) {
+              refill_fast();
+              if (JXL_UNLIKELY(!step(count))) break;
+              count++;
+              if (JXL_UNLIKELY(!step(count))) break;
+              count++;
+              if (JXL_UNLIKELY(!step(count))) break;
+              count++;
+            }
+          } else if (max_total_bits <= 28) {
+            while (count + 2 <= chunk_len) {
+              refill_fast();
+              if (JXL_UNLIKELY(!step(count))) break;
+              count++;
+              if (JXL_UNLIKELY(!step(count))) break;
+              count++;
+            }
+          }
+          while (count < chunk_len) {
+            refill_fast();
+            if (JXL_UNLIKELY(!step(count))) break;
+            count++;
+          }
+          if (count > 0) {
+            v = last_v;
+            sv = res_buf[count - 1];
+          }
+          return count;
+        };
+
+        // Row 0: top == topleft == left.
+        {
+          pixel_type *JXL_RESTRICT r = channel.Row(0);
+          if (run == 0) {
+            decode_single();
+          } else {
+            run--;
+          }
+          pixel_type left = static_cast<pixel_type>(sv);
+          r[0] = left;
+          size_t x = 1;
+          while (x < w) {
+            if (JXL_UNLIKELY(run > 0)) {
+              const size_t len = std::min<size_t>(run, w - x);
+              run -= static_cast<uint32_t>(len);
+              if (sv == 0) {
+                std::fill(r + x, r + x + len, left);
+                x += len;
+              } else {
+                const size_t end = x + len;
+                for (; x < end; x++) {
+                  left = static_cast<pixel_type>(sv + left);
+                  r[x] = left;
+                }
+              }
+            } else {
+              const size_t chunk_len = std::min<size_t>(kRowChunk, w - x);
+              const size_t count = decode_batch(chunk_len);
+              for (size_t i = 0; i < count; i++) {
+                left = static_cast<pixel_type>(res_buf[i] + left);
+                r[x + i] = left;
+              }
+              x += count;
+              if (count < chunk_len) {
+                decode_special();
+                left = static_cast<pixel_type>(sv + left);
+                r[x] = left;
+                x++;
+              }
+            }
+          }
+        }
+        // Rows 1..h-1.
+        for (size_t y = 1; y < h; y++) {
+          pixel_type *JXL_RESTRICT r = channel.Row(y);
+          const pixel_type *JXL_RESTRICT rtop = channel.Row(y - 1);
+          if (JXL_UNLIKELY(run >= w && sv == 0)) {
+            memcpy(r, rtop, w * sizeof(pixel_type));
+            run -= static_cast<uint32_t>(w);
+            continue;
+          }
+          if (run == 0) {
+            decode_single();
+          } else {
+            run--;
+          }
+          pixel_type topleft = rtop[0];
+          pixel_type left = static_cast<pixel_type>(sv + topleft);
+          r[0] = left;
+          size_t x = 1;
+          while (x < w) {
+            if (JXL_UNLIKELY(run > 0)) {
+              const size_t len = std::min<size_t>(run, w - x);
+              run -= static_cast<uint32_t>(len);
+              if (sv == 0 && left == topleft) {
+                memcpy(r + x, rtop + x, len * sizeof(pixel_type));
+                x += len;
+                left = topleft = rtop[x - 1];
+              } else {
+                const size_t end = x + len;
+                for (; x < end; x++) {
+                  const pixel_type top = rtop[x];
+                  left = static_cast<pixel_type>(
+                      sv + ClampedGradient(top, left, topleft));
+                  r[x] = left;
+                  topleft = top;
+                }
+              }
+            } else {
+              const size_t chunk_len = std::min<size_t>(kRowChunk, w - x);
+              const size_t count = decode_batch(chunk_len);
+              const pixel_type *JXL_RESTRICT rt = rtop + x;
+              pixel_type *JXL_RESTRICT rout = r + x;
+              for (size_t i = 0; i < count; i++) {
+                const pixel_type top = rt[i];
+                left = static_cast<pixel_type>(
+                    res_buf[i] + ClampedGradient(top, left, topleft));
+                rout[i] = left;
+                topleft = top;
+              }
+              x += count;
+              if (count < chunk_len) {
+                decode_special();
+                const pixel_type top = rtop[x];
+                left = static_cast<pixel_type>(
+                    sv + ClampedGradient(top, left, topleft));
+                r[x] = left;
+                topleft = top;
+                x++;
+              }
+            }
+          }
+        }
+        br->LoadFastState(bs);
+        fl_run = run;
+        fl_v = v;
+        return true;
+      }
+      // Generic fallback when uint_config is not 000.
       {
         pixel_type *JXL_RESTRICT r = channel.Row(0);
         if (run == 0) {

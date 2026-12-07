@@ -144,9 +144,24 @@ static JXL_INLINE int SpecialDistance(size_t index, int multiplier) {
   return (dist > 1) ? dist : 1;
 }
 
+struct FastHuff000Entry {
+  uint32_t base;       // 0 if token==0, else 1u << (token - 1)
+  uint8_t huff_bits;   // 0..8
+  uint8_t total_bits;  // huff_bits + extra_bits (<= 37)
+  uint8_t is_special;  // 1 if 2nd-level Huffman, LZ77 token, or token > 30
+  uint8_t pad;
+};
+
+struct FastHuff000Table {
+  FastHuff000Entry entries[1u << kHuffmanTableBits];
+  uint8_t max_total_bits = 0xFF;
+  bool valid = false;
+};
+
 struct ANSCode {
   AlignedMemory alias_tables;
   std::vector<HuffmanDecodingData> huffman_data;
+  std::vector<FastHuff000Table> fast_huff000;
   std::vector<HybridUintConfig> uint_config;
   std::vector<int> degenerate_symbols;
   bool use_prefix_code;
@@ -302,6 +317,12 @@ class ANSSymbolReader {
     return true;
   }
   bool UsesLZ77() const { return lz77_enabled_; }
+
+  const FastHuff000Table* GetFastHuff000(size_t ctx) const {
+    if (fast_huff000_ == nullptr) return nullptr;
+    const FastHuff000Table& t = fast_huff000_[ctx];
+    return t.valid ? &t : nullptr;
+  }
 
   // Takes a *clustered* idx. Inlined, for use in hot paths.
   template <bool uses_lz77>
@@ -483,6 +504,7 @@ class ANSSymbolReader {
 
   const AliasTable::Entry* JXL_RESTRICT alias_tables_;  // not owned
   const HuffmanDecodingData* huffman_data_;
+  const FastHuff000Table* fast_huff000_ = nullptr;
   bool use_prefix_code_;
   uint32_t state_ = ANS_SIGNATURE << 16u;
   const HybridUintConfig* JXL_RESTRICT configs;

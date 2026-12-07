@@ -78,6 +78,23 @@ class BitReader {
   }
   BitReader& operator=(const BitReader& other) = delete;
 
+  struct FastState {
+    uint64_t buf;
+    size_t bits_in_buf;
+    const uint8_t* JXL_RESTRICT next_byte;
+    const uint8_t* end_minus_8;
+  };
+
+  JXL_INLINE FastState SaveFastState() const {
+    return {buf_, bits_in_buf_, next_byte_, end_minus_8_};
+  }
+
+  JXL_INLINE void LoadFastState(const FastState& s) {
+    buf_ = s.buf;
+    bits_in_buf_ = s.bits_in_buf;
+    next_byte_ = s.next_byte;
+  }
+
   // For time-critical reads, refills can be shared by multiple reads.
   // Based on variant 4 (plus bounds-checking), see
   // fgiesen.wordpress.com/2018/02/20/reading-bits-in-far-too-many-ways-part-2/
