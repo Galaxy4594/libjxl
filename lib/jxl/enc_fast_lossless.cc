@@ -235,7 +235,8 @@ FJXL_UNUSED FJXL_INLINE uint32_t CtzNonZero(uint64_t v) {
 
 // Compiles to a memcpy on little-endian systems.
 FJXL_INLINE void StoreLE64(uint8_t* tgt, uint64_t data) {
-#if (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__))
+#if !defined(_WIN32) && \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__))
   for (int i = 0; i < 8; i++) {
     tgt[i] = (data >> (i * 8)) & 0xFF;
   }
@@ -277,28 +278,32 @@ struct BitWriter {
   FJXL_INLINE void WriteMultiple(const uint64_t* nbits, const uint64_t* bits,
                                  size_t n) {
     // Necessary because Write() is only guaranteed to work with <=56 bits.
-    // Trying to SIMD-fy this code results in lower speed (and definitely less
-    // clarity).
-    {
-      for (size_t i = 0; i < n; i++) {
-        this->buffer |= bits[i] << this->bits_in_buffer;
-        memcpy(this->data.get() + this->bytes_written, &this->buffer, 8);
-        uint64_t shift = 64 - this->bits_in_buffer;
-        this->bits_in_buffer += nbits[i];
-        // This `if` seems to be faster than using ternaries.
-        if (this->bits_in_buffer >= 64) {
-          uint64_t next_buffer = shift >= 64 ? 0 : bits[i] >> shift;
-          this->buffer = next_buffer;
-          this->bits_in_buffer -= 64;
-          this->bytes_written += 8;
-        }
+    // Promote BitWriter state to local registers so stores through `dst`
+    // (uint8_t*) cannot alias member fields and force reloads per iteration.
+    uint8_t* __restrict dst = this->data.get() + this->bytes_written;
+    uint64_t bitbuf = this->buffer;
+    size_t bitcnt = this->bits_in_buffer;
+    for (size_t i = 0; i < n; i++) {
+      uint64_t b = bits[i];
+      bitbuf |= b << bitcnt;
+      StoreLE64(dst, bitbuf);
+      uint64_t shift = 64 - bitcnt;
+      bitcnt += nbits[i];
+      // This `if` seems to be faster than using ternaries.
+      if (bitcnt >= 64) {
+        bitbuf = shift >= 64 ? 0 : b >> shift;
+        bitcnt -= 64;
+        dst += 8;
       }
-      memcpy(this->data.get() + this->bytes_written, &this->buffer, 8);
-      size_t bytes_in_buffer = this->bits_in_buffer / 8;
-      this->bits_in_buffer -= bytes_in_buffer * 8;
-      this->buffer >>= bytes_in_buffer * 8;
-      this->bytes_written += bytes_in_buffer;
     }
+    StoreLE64(dst, bitbuf);
+    size_t bytes_in_buffer = bitcnt >> 3;
+    bitcnt &= 7;
+    bitbuf >>= (bytes_in_buffer << 3);
+    dst += bytes_in_buffer;
+    this->bytes_written = static_cast<size_t>(dst - this->data.get());
+    this->bits_in_buffer = bitcnt;
+    this->buffer = bitbuf;
   }
 
   std::unique_ptr<uint8_t[], void (*)(void*)> data = {nullptr, free};
@@ -470,31 +475,47 @@ struct PrefixCode {
                                             uint8_t* nbits) {
     assert(precision < 15);
     assert(n <= kMaxNumSymbols);
-    std::vector<T> dynp(((1U << precision) + 1) * (n + 1), infty);
+    const size_t max_off = size_t{1} << precision;
+    const size_t stride = max_off + 1;
+    const size_t total_elems = stride * (n + 1);
+    constexpr size_t kMaxStackElems = sizeof(T) == 4 ? 768 : 256;
+    T stack_dp[kMaxStackElems];
+    std::vector<T> heap_dp;
+    T* dynp;
+    if (total_elems <= kMaxStackElems) {
+      dynp = stack_dp;
+      std::fill(dynp, dynp + total_elems, infty);
+    } else {
+      heap_dp.assign(total_elems, infty);
+      dynp = heap_dp.data();
+    }
     auto d = [&](size_t sym, size_t off) -> T& {
-      return dynp[sym * ((1 << precision) + 1) + off];
+      return dynp[sym * stride + off];
     };
     d(0, 0) = 0;
     for (size_t sym = 0; sym < n; sym++) {
+      const T* __restrict prev_row = dynp + sym * stride;
+      T* __restrict cur_row = dynp + (sym + 1) * stride;
+      const T f = static_cast<T>(freqs[sym]);
       for (T bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        size_t off_delta = 1U << (precision - bits);
-        for (size_t off = 0; off + off_delta <= (1U << precision); off++) {
-          d(sym + 1, off + off_delta) =
-              std::min(d(sym, off) + static_cast<T>(freqs[sym]) * bits,
-                       d(sym + 1, off + off_delta));
+        const size_t off_delta = size_t{1} << (precision - bits);
+        const T add = f * bits;
+        for (size_t off = 0; off + off_delta <= max_off; off++) {
+          cur_row[off + off_delta] =
+              std::min(prev_row[off] + add, cur_row[off + off_delta]);
         }
       }
     }
 
     size_t sym = n;
-    size_t off = 1U << precision;
+    size_t off = max_off;
 
     assert(d(sym, off) != infty);
 
     while (sym-- > 0) {
       assert(off > 0);
       for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        size_t off_delta = 1U << (precision - bits);
+        size_t off_delta = size_t{1} << (precision - bits);
         if (off_delta <= off &&
             d(sym + 1, off) == d(sym, off - off_delta) + freqs[sym] * bits) {
           off -= off_delta;
@@ -979,14 +1000,23 @@ size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
             writer.data.get() + bw_pos, full_byte_count, frame->bits_in_buffer,
             output, frame->bit_buffer);
       }
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
       // Copy 8 bytes at a time until we reach the border.
-      for (; i + 8 < full_byte_count; i += 8) {
-        uint64_t chunk;
-        memcpy(&chunk, writer.data.get() + bw_pos + i, 8);
-        uint64_t out = frame->bit_buffer | (chunk << frame->bits_in_buffer);
-        memcpy(output + i, &out, 8);
-        frame->bit_buffer = chunk >> (64 - frame->bits_in_buffer);
+      {
+        const uint8_t* __restrict src = writer.data.get() + bw_pos;
+        unsigned char* __restrict dst = output;
+        uint64_t bitbuf = frame->bit_buffer;
+        const size_t lshift = frame->bits_in_buffer;
+        const size_t rshift = 64 - lshift;
+        for (; i + 8 < full_byte_count; i += 8) {
+          uint64_t chunk;
+          memcpy(&chunk, src + i, 8);
+          uint64_t out = bitbuf | (chunk << lshift);
+          memcpy(dst + i, &out, 8);
+          bitbuf = chunk >> rshift;
+        }
+        frame->bit_buffer = bitbuf;
       }
 #endif
       for (; i < full_byte_count; i++) {
@@ -1080,6 +1110,12 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 Add(const SIMDVec32& oth) const {
     return SIMDVec32{_mm512_add_epi32(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec32 MinSigned(const SIMDVec32& oth) const {
+    return SIMDVec32{_mm512_min_epi32(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec32 MaxSigned(const SIMDVec32& oth) const {
+    return SIMDVec32{_mm512_max_epi32(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec32 Xor(const SIMDVec32& oth) const {
     return SIMDVec32{_mm512_xor_epi32(vec, oth.vec)};
   }
@@ -1144,6 +1180,8 @@ struct SIMDVec16 {
     return SIMDVec16{_mm512_or_si512(lzlo, _mm512_slli_epi32(lzhi, 16))};
   }
 
+  FJXL_INLINE SIMDVec16 ValToTokenUpTo8() const { return ValToToken(); }
+
   FJXL_INLINE SIMDVec16 SatSubU(const SIMDVec16& to_subtract) const {
     return SIMDVec16{_mm512_subs_epu16(vec, to_subtract.vec)};
   }
@@ -1155,6 +1193,12 @@ struct SIMDVec16 {
   }
   FJXL_INLINE SIMDVec16 Min(const SIMDVec16& oth) const {
     return SIMDVec16{_mm512_min_epu16(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec16 MinSigned(const SIMDVec16& oth) const {
+    return SIMDVec16{_mm512_min_epi16(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec16 MaxSigned(const SIMDVec16& oth) const {
+    return SIMDVec16{_mm512_max_epi16(vec, oth.vec)};
   }
   FJXL_INLINE Mask16 Eq(const SIMDVec16& oth) const {
     return Mask16{_mm512_cmpeq_epi16_mask(vec, oth.vec)};
@@ -1180,9 +1224,15 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 PrepareForU8Lookup() const {
     return SIMDVec16{_mm512_or_si512(vec, _mm512_set1_epi16(0xFF00))};
   }
+  FJXL_INLINE static SIMDVec16 LoadU8Table(const uint8_t* table) {
+    return SIMDVec16{
+        _mm512_broadcast_i32x4(_mm_loadu_si128((__m128i*)table))};
+  }
+  FJXL_INLINE SIMDVec16 U8LookupVec(const SIMDVec16& tbl) const {
+    return SIMDVec16{_mm512_shuffle_epi8(tbl.vec, vec)};
+  }
   FJXL_INLINE SIMDVec16 U8Lookup(const uint8_t* table) const {
-    return SIMDVec16{_mm512_shuffle_epi8(
-        _mm512_broadcast_i32x4(_mm_loadu_si128((__m128i*)table)), vec)};
+    return U8LookupVec(LoadU8Table(table));
   }
   FJXL_INLINE VecPair<SIMDVec16> Interleave(const SIMDVec16& low) const {
     auto lo = _mm512_unpacklo_epi16(low.vec, vec);
@@ -1436,6 +1486,9 @@ struct Bits16 {
     bits = _mm512_or_si512(_mm512_sllv_epi16(bits, low.nbits), low.bits);
     nbits = _mm512_add_epi16(nbits, low.nbits);
   }
+  void InterleaveWithPow2(const Bits16& low, const SIMDVec16& /*pow2*/) {
+    Interleave(low);
+  }
 
   void ClipTo(size_t n) {
     n = std::min<size_t>(n, 32);
@@ -1517,6 +1570,12 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 Add(const SIMDVec32& oth) const {
     return SIMDVec32{_mm256_add_epi32(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec32 MinSigned(const SIMDVec32& oth) const {
+    return SIMDVec32{_mm256_min_epi32(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec32 MaxSigned(const SIMDVec32& oth) const {
+    return SIMDVec32{_mm256_max_epi32(vec, oth.vec)};
+  }
   FJXL_INLINE SIMDVec32 Xor(const SIMDVec32& oth) const {
     return SIMDVec32{_mm256_xor_si256(vec, oth.vec)};
   }
@@ -1571,17 +1630,13 @@ struct SIMDVec16 {
   }
 
   FJXL_INLINE SIMDVec16 ValToToken() const {
-    auto nibble0 =
-        _mm256_or_si256(_mm256_and_si256(vec, _mm256_set1_epi16(0xF)),
-                        _mm256_set1_epi16(0xFF00));
-    auto nibble1 = _mm256_or_si256(
-        _mm256_and_si256(_mm256_srli_epi16(vec, 4), _mm256_set1_epi16(0xF)),
-        _mm256_set1_epi16(0xFF00));
-    auto nibble2 = _mm256_or_si256(
-        _mm256_and_si256(_mm256_srli_epi16(vec, 8), _mm256_set1_epi16(0xF)),
-        _mm256_set1_epi16(0xFF00));
-    auto nibble3 =
-        _mm256_or_si256(_mm256_srli_epi16(vec, 12), _mm256_set1_epi16(0xFF00));
+    // High byte of every masked nibble is 0x00, and lut[0] == 0, so vpshufb
+    // produces 0 in the high byte without needing `| 0xFF00`.
+    auto mask = _mm256_set1_epi16(0xF);
+    auto nibble0 = _mm256_and_si256(vec, mask);
+    auto nibble1 = _mm256_and_si256(_mm256_srli_epi16(vec, 4), mask);
+    auto nibble2 = _mm256_and_si256(_mm256_srli_epi16(vec, 8), mask);
+    auto nibble3 = _mm256_srli_epi16(vec, 12);
 
     auto lut0 = _mm256_broadcastsi128_si256(
         _mm_setr_epi8(0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4));
@@ -1602,6 +1657,29 @@ struct SIMDVec16 {
     return SIMDVec16{token};
   }
 
+  // Faster specialization for UpTo8Bits where packed residuals are < 2048
+  // (nibble3 is always 0, and vec >> 8 is already in [0..7]).
+  FJXL_INLINE SIMDVec16 ValToTokenUpTo8() const {
+    auto mask = _mm256_set1_epi16(0xF);
+    auto nibble0 = _mm256_and_si256(vec, mask);
+    auto nibble1 = _mm256_and_si256(_mm256_srli_epi16(vec, 4), mask);
+    auto nibble2 = _mm256_srli_epi16(vec, 8);
+
+    auto lut0 = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4));
+    auto lut1 = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8));
+    auto lut2 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 9, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12));
+
+    auto token0 = _mm256_shuffle_epi8(lut0, nibble0);
+    auto token1 = _mm256_shuffle_epi8(lut1, nibble1);
+    auto token2 = _mm256_shuffle_epi8(lut2, nibble2);
+
+    auto token = _mm256_max_epi16(_mm256_max_epi16(token0, token1), token2);
+    return SIMDVec16{token};
+  }
+
   FJXL_INLINE SIMDVec16 SatSubU(const SIMDVec16& to_subtract) const {
     return SIMDVec16{_mm256_subs_epu16(vec, to_subtract.vec)};
   }
@@ -1613,6 +1691,12 @@ struct SIMDVec16 {
   }
   FJXL_INLINE SIMDVec16 Min(const SIMDVec16& oth) const {
     return SIMDVec16{_mm256_min_epu16(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec16 MinSigned(const SIMDVec16& oth) const {
+    return SIMDVec16{_mm256_min_epi16(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec16 MaxSigned(const SIMDVec16& oth) const {
+    return SIMDVec16{_mm256_max_epi16(vec, oth.vec)};
   }
   FJXL_INLINE Mask16 Eq(const SIMDVec16& oth) const {
     return Mask16{_mm256_cmpeq_epi16(vec, oth.vec)};
@@ -1651,9 +1735,15 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 PrepareForU8Lookup() const {
     return SIMDVec16{_mm256_or_si256(vec, _mm256_set1_epi16(0xFF00))};
   }
+  FJXL_INLINE static SIMDVec16 LoadU8Table(const uint8_t* table) {
+    return SIMDVec16{
+        _mm256_broadcastsi128_si256(_mm_loadu_si128((__m128i*)table))};
+  }
+  FJXL_INLINE SIMDVec16 U8LookupVec(const SIMDVec16& tbl) const {
+    return SIMDVec16{_mm256_shuffle_epi8(tbl.vec, vec)};
+  }
   FJXL_INLINE SIMDVec16 U8Lookup(const uint8_t* table) const {
-    return SIMDVec16{_mm256_shuffle_epi8(
-        _mm256_broadcastsi128_si256(_mm_loadu_si128((__m128i*)table)), vec)};
+    return U8LookupVec(LoadU8Table(table));
   }
   FJXL_INLINE VecPair<SIMDVec16> Interleave(const SIMDVec16& low) const {
     auto v02 = _mm256_unpacklo_epi16(low.vec, vec);
@@ -1944,6 +2034,11 @@ struct Bits16 {
     nbits = _mm256_add_epi16(nbits, low.nbits);
     bits = _mm256_or_si256(bits_shifted, low.bits);
   }
+  void InterleaveWithPow2(const Bits16& low, const SIMDVec16& low_pow2) {
+    auto bits_shifted = _mm256_mullo_epi16(bits, low_pow2.vec);
+    nbits = _mm256_add_epi16(nbits, low.nbits);
+    bits = _mm256_or_si256(bits_shifted, low.bits);
+  }
 
   void ClipTo(size_t n) {
     n = std::min<size_t>(n, 16);
@@ -2017,6 +2112,14 @@ struct SIMDVec32 {
   FJXL_INLINE SIMDVec32 Add(const SIMDVec32& oth) const {
     return SIMDVec32{vaddq_u32(vec, oth.vec)};
   }
+  FJXL_INLINE SIMDVec32 MinSigned(const SIMDVec32& oth) const {
+    return SIMDVec32{vreinterpretq_u32_s32(
+        vminq_s32(vreinterpretq_s32_u32(vec), vreinterpretq_s32_u32(oth.vec)))};
+  }
+  FJXL_INLINE SIMDVec32 MaxSigned(const SIMDVec32& oth) const {
+    return SIMDVec32{vreinterpretq_u32_s32(
+        vmaxq_s32(vreinterpretq_s32_u32(vec), vreinterpretq_s32_u32(oth.vec)))};
+  }
   FJXL_INLINE SIMDVec32 Xor(const SIMDVec32& oth) const {
     return SIMDVec32{veorq_u32(vec, oth.vec)};
   }
@@ -2073,6 +2176,7 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 ValToToken() const {
     return SIMDVec16{vsubq_u16(vdupq_n_u16(16), vclzq_u16(vec))};
   }
+  FJXL_INLINE SIMDVec16 ValToTokenUpTo8() const { return ValToToken(); }
   FJXL_INLINE SIMDVec16 SatSubU(const SIMDVec16& to_subtract) const {
     return SIMDVec16{vqsubq_u16(vec, to_subtract.vec)};
   }
@@ -2084,6 +2188,14 @@ struct SIMDVec16 {
   }
   FJXL_INLINE SIMDVec16 Min(const SIMDVec16& oth) const {
     return SIMDVec16{vminq_u16(vec, oth.vec)};
+  }
+  FJXL_INLINE SIMDVec16 MinSigned(const SIMDVec16& oth) const {
+    return SIMDVec16{vreinterpretq_u16_s16(
+        vminq_s16(vreinterpretq_s16_u16(vec), vreinterpretq_s16_u16(oth.vec)))};
+  }
+  FJXL_INLINE SIMDVec16 MaxSigned(const SIMDVec16& oth) const {
+    return SIMDVec16{vreinterpretq_u16_s16(
+        vmaxq_s16(vreinterpretq_s16_u16(vec), vreinterpretq_s16_u16(oth.vec)))};
   }
   FJXL_INLINE Mask16 Eq(const SIMDVec16& oth) const {
     return Mask16{vceqq_u16(vec, oth.vec)};
@@ -2110,10 +2222,16 @@ struct SIMDVec16 {
   FJXL_INLINE SIMDVec16 PrepareForU8Lookup() const {
     return SIMDVec16{vorrq_u16(vec, vdupq_n_u16(0xFF00))};
   }
-  FJXL_INLINE SIMDVec16 U8Lookup(const uint8_t* table) const {
-    uint8x16_t tbl = vld1q_u8(table);
+  FJXL_INLINE static SIMDVec16 LoadU8Table(const uint8_t* table) {
+    return SIMDVec16{vreinterpretq_u16_u8(vld1q_u8(table))};
+  }
+  FJXL_INLINE SIMDVec16 U8LookupVec(const SIMDVec16& tbl) const {
     uint8x16_t indices = vreinterpretq_u8_u16(vec);
-    return SIMDVec16{vreinterpretq_u16_u8(vqtbl1q_u8(tbl, indices))};
+    return SIMDVec16{
+        vreinterpretq_u16_u8(vqtbl1q_u8(vreinterpretq_u8_u16(tbl.vec), indices))};
+  }
+  FJXL_INLINE SIMDVec16 U8Lookup(const uint8_t* table) const {
+    return U8LookupVec(LoadU8Table(table));
   }
   FJXL_INLINE VecPair<SIMDVec16> Interleave(const SIMDVec16& low) const {
     return {SIMDVec16{vzip1q_u16(low.vec, vec)},
@@ -2272,6 +2390,9 @@ struct Bits16 {
         vorrq_u16(vshlq_u16(bits, vreinterpretq_s16_u16(low.nbits)), low.bits);
     nbits = vaddq_u16(nbits, low.nbits);
   }
+  void InterleaveWithPow2(const Bits16& low, const SIMDVec16& /*pow2*/) {
+    Interleave(low);
+  }
 
   void ClipTo(size_t n) {
     n = std::min<size_t>(n, 8);
@@ -2398,6 +2519,7 @@ FJXL_INLINE void StoreSIMDUpTo8(const uint16_t* nbits_tok,
 }
 
 // Huffman and raw bits don't necessarily fit in a single u16 here.
+template <bool full_chunk>
 FJXL_INLINE void StoreSIMDUpTo14(const uint16_t* nbits_tok,
                                  const uint16_t* bits_tok,
                                  const uint16_t* nbits_huff,
@@ -2409,15 +2531,18 @@ FJXL_INLINE void StoreSIMDUpTo14(const uint16_t* nbits_tok,
       SIMDVec16::Load(nbits_tok).Interleave(SIMDVec16::Load(nbits_huff));
   Bits16 low = Bits16::FromRaw(nbits.low, bits.low);
   Bits16 hi = Bits16::FromRaw(nbits.hi, bits.hi);
-  low.ClipTo(2 * n);
-  low.Skip(2 * skip);
-  hi.ClipTo(std::max(2 * n, SIMDVec16::kLanes) - SIMDVec16::kLanes);
-  hi.Skip(std::max(2 * skip, SIMDVec16::kLanes) - SIMDVec16::kLanes);
+  if (!full_chunk) {
+    low.ClipTo(2 * n);
+    low.Skip(2 * skip);
+    hi.ClipTo(std::max(2 * n, SIMDVec16::kLanes) - SIMDVec16::kLanes);
+    hi.Skip(std::max(2 * skip, SIMDVec16::kLanes) - SIMDVec16::kLanes);
+  }
 
   bits_out[0] = low.Merge();
   bits_out[1] = hi.Merge();
 }
 
+template <bool full_chunk>
 FJXL_INLINE void StoreSIMDAbove14(const uint32_t* nbits_tok,
                                   const uint32_t* bits_tok,
                                   const uint16_t* nbits_huff,
@@ -2438,12 +2563,16 @@ FJXL_INLINE void StoreSIMDAbove14(const uint32_t* nbits_tok,
   Bits32 huff_hi = Bits32::FromRaw(huff_nbits.hi, huff_bits.hi);
 
   bits_low.Interleave(huff_low);
-  bits_low.ClipTo(n);
-  bits_low.Skip(skip);
+  if (!full_chunk) {
+    bits_low.ClipTo(n);
+    bits_low.Skip(skip);
+  }
   bits_out[0] = bits_low;
   bits_hi.Interleave(huff_hi);
-  bits_hi.ClipTo(std::max(n, SIMDVec32::kLanes) - SIMDVec32::kLanes);
-  bits_hi.Skip(std::max(skip, SIMDVec32::kLanes) - SIMDVec32::kLanes);
+  if (!full_chunk) {
+    bits_hi.ClipTo(std::max(n, SIMDVec32::kLanes) - SIMDVec32::kLanes);
+    bits_hi.Skip(std::max(skip, SIMDVec32::kLanes) - SIMDVec32::kLanes);
+  }
   bits_out[1] = bits_hi;
 }
 
@@ -2625,27 +2754,36 @@ using simd_t = typename detail::SIMDType<T>::type;
 
 // This function will process exactly one vector worth of pixels.
 
-template <typename T>
-size_t PredictPixels(const signed_t<T>* pixels, const signed_t<T>* pixels_left,
-                     const signed_t<T>* pixels_top,
-                     const signed_t<T>* pixels_topleft,
-                     unsigned_t<T>* residuals) {
+template <typename T, bool can_use_minmax>
+FJXL_INLINE size_t PredictPixels(const signed_t<T>* pixels,
+                                 const signed_t<T>* pixels_left,
+                                 const signed_t<T>* pixels_top,
+                                 const signed_t<T>* pixels_topleft,
+                                 unsigned_t<T>* residuals) {
   T px = T::Load((unsigned_t<T>*)pixels);
   T left = T::Load((unsigned_t<T>*)pixels_left);
   T top = T::Load((unsigned_t<T>*)pixels_top);
   T topleft = T::Load((unsigned_t<T>*)pixels_topleft);
-  T ac = left.Sub(topleft);
-  T ab = left.Sub(top);
-  T bc = top.Sub(topleft);
-  T grad = ac.Add(top);
-  T d = ab.Xor(bc);
-  T zero = T::Val(0);
-  T clamp = zero.Gt(d).IfThenElse(top, left);
-  T s = ac.Xor(bc);
-  T pred = zero.Gt(s).IfThenElse(grad, clamp);
+  T pred;
+  if (can_use_minmax) {
+    T mn = left.MinSigned(top);
+    T mx = left.MaxSigned(top);
+    T grad = left.Sub(topleft).Add(top);
+    pred = grad.MaxSigned(mn).MinSigned(mx);
+  } else {
+    T ac = left.Sub(topleft);
+    T ab = left.Sub(top);
+    T bc = top.Sub(topleft);
+    T grad = ac.Add(top);
+    T d = ab.Xor(bc);
+    T zero = T::Val(0);
+    T clamp = zero.Gt(d).IfThenElse(top, left);
+    T s = ac.Xor(bc);
+    pred = zero.Gt(s).IfThenElse(grad, clamp);
+  }
   T res = px.Sub(pred);
-  T res_times_2 = res.Add(res);
-  res = zero.Gt(res).IfThenElse(T::Val(-1).Sub(res_times_2), res_times_2);
+  res = res.Add(res).Xor(
+      res.template SignedShiftRight<sizeof(signed_t<T>) * 8 - 1>());
   res.Store(residuals);
   return res.Eq(T::Val(0)).CountPrefix();
 }
@@ -2700,33 +2838,46 @@ struct UpTo8Bits {
   };
   static size_t MaxEncodedBitsPerSample() { return 16; }
   static constexpr size_t kInputBytes = 1;
+  static constexpr bool kCanUseMinMaxPred = true;
   using pixel_t = int16_t;
   using upixel_t = uint16_t;
 
   static void PrepareForSimd(const uint8_t* nbits, const uint8_t* bits,
-                             size_t n, uint8_t* nbits_simd,
-                             uint8_t* bits_simd) {
+                             size_t n, uint8_t* nbits_simd, uint8_t* bits_simd,
+                             uint8_t* pow2_simd) {
     assert(n <= 16);
     memcpy(nbits_simd, nbits, 16);
     memcpy(bits_simd, bits, 16);
+    for (size_t i = 0; i < 16; i++) {
+      pow2_simd[i] = nbits[i] < 8 ? static_cast<uint8_t>(1u << nbits[i]) : 0;
+    }
   }
 
 #ifdef FJXL_GENERIC_SIMD
-  static void EncodeChunkSimd(upixel_t* residuals, size_t n, size_t skip,
-                              const uint8_t* raw_nbits_simd,
-                              const uint8_t* raw_bits_simd, BitWriter& output) {
+  template <bool full_chunk>
+  static FJXL_INLINE void EncodeChunkSimd(
+      upixel_t* residuals, size_t n, size_t skip,
+      const SIMDVec16& raw_nbits_vec, const SIMDVec16& raw_bits_vec,
+      const SIMDVec16& raw_pow2_vec, BitWriter& output) {
     Bits32 bits32[kChunkSize / SIMDVec16::kLanes];
-    alignas(64) uint16_t bits[SIMDVec16::kLanes];
-    alignas(64) uint16_t nbits[SIMDVec16::kLanes];
-    alignas(64) uint16_t bits_huff[SIMDVec16::kLanes];
-    alignas(64) uint16_t nbits_huff[SIMDVec16::kLanes];
-    alignas(64) uint16_t token[SIMDVec16::kLanes];
+    const SIMDVec16 one = SIMDVec16::Val(1);
     for (size_t i = 0; i < kChunkSize; i += SIMDVec16::kLanes) {
-      TokenizeSIMD(residuals + i, token, nbits, bits);
-      HuffmanSIMDUpTo13(token, raw_nbits_simd, raw_bits_simd, nbits_huff,
-                        bits_huff);
-      StoreSIMDUpTo8(nbits, bits, nbits_huff, bits_huff, std::max(n, i) - i,
-                     std::max(skip, i) - i, bits32 + i / SIMDVec16::kLanes);
+      SIMDVec16 res = SIMDVec16::Load(residuals + i);
+      SIMDVec16 token = res.ValToTokenUpTo8();
+      SIMDVec16 nbits_tok = token.SatSubU(one);
+      SIMDVec16 bits_tok = res.SatSubU(nbits_tok.Pow2());
+      SIMDVec16 tok_idx = token.PrepareForU8Lookup();
+      SIMDVec16 nbits_huff = tok_idx.U8LookupVec(raw_nbits_vec);
+      SIMDVec16 bits_huff = tok_idx.U8LookupVec(raw_bits_vec);
+      SIMDVec16 pow2_huff = tok_idx.U8LookupVec(raw_pow2_vec);
+      Bits16 bits = Bits16::FromRaw(nbits_tok, bits_tok);
+      Bits16 huff_bits = Bits16::FromRaw(nbits_huff, bits_huff);
+      bits.InterleaveWithPow2(huff_bits, pow2_huff);
+      if (!full_chunk) {
+        bits.ClipTo(std::max(n, i) - i);
+        bits.Skip(std::max(skip, i) - i);
+      }
+      bits32[i / SIMDVec16::kLanes] = bits.Merge();
     }
     StoreToWriter<kChunkSize / SIMDVec16::kLanes>(bits32, output);
   }
@@ -2762,21 +2913,24 @@ struct From9To13Bits {
   };
   static size_t MaxEncodedBitsPerSample() { return 22; }
   static constexpr size_t kInputBytes = 2;
+  static constexpr bool kCanUseMinMaxPred = true;
   using pixel_t = int16_t;
   using upixel_t = uint16_t;
 
   static void PrepareForSimd(const uint8_t* nbits, const uint8_t* bits,
-                             size_t n, uint8_t* nbits_simd,
-                             uint8_t* bits_simd) {
+                             size_t n, uint8_t* nbits_simd, uint8_t* bits_simd,
+                             uint8_t* /*pow2_simd*/) {
     assert(n <= 16);
     memcpy(nbits_simd, nbits, 16);
     memcpy(bits_simd, bits, 16);
   }
 
 #ifdef FJXL_GENERIC_SIMD
-  static void EncodeChunkSimd(upixel_t* residuals, size_t n, size_t skip,
-                              const uint8_t* raw_nbits_simd,
-                              const uint8_t* raw_bits_simd, BitWriter& output) {
+  template <bool full_chunk>
+  static FJXL_INLINE void EncodeChunkSimd(
+      upixel_t* residuals, size_t n, size_t skip,
+      const SIMDVec16& raw_nbits_vec, const SIMDVec16& raw_bits_vec,
+      const SIMDVec16& /*raw_pow2_vec*/, BitWriter& output) {
     Bits32 bits32[2 * kChunkSize / SIMDVec16::kLanes];
     alignas(64) uint16_t bits[SIMDVec16::kLanes];
     alignas(64) uint16_t nbits[SIMDVec16::kLanes];
@@ -2785,11 +2939,12 @@ struct From9To13Bits {
     alignas(64) uint16_t token[SIMDVec16::kLanes];
     for (size_t i = 0; i < kChunkSize; i += SIMDVec16::kLanes) {
       TokenizeSIMD(residuals + i, token, nbits, bits);
-      HuffmanSIMDUpTo13(token, raw_nbits_simd, raw_bits_simd, nbits_huff,
-                        bits_huff);
-      StoreSIMDUpTo14(nbits, bits, nbits_huff, bits_huff, std::max(n, i) - i,
-                      std::max(skip, i) - i,
-                      bits32 + 2 * i / SIMDVec16::kLanes);
+      SIMDVec16 tok = SIMDVec16::Load(token).PrepareForU8Lookup();
+      tok.U8LookupVec(raw_nbits_vec).Store(nbits_huff);
+      tok.U8LookupVec(raw_bits_vec).Store(bits_huff);
+      StoreSIMDUpTo14<full_chunk>(nbits, bits, nbits_huff, bits_huff,
+                                  std::max(n, i) - i, std::max(skip, i) - i,
+                                  bits32 + 2 * i / SIMDVec16::kLanes);
     }
     StoreToWriter<2 * kChunkSize / SIMDVec16::kLanes>(bits32, output);
   }
@@ -2828,12 +2983,13 @@ struct Exactly14Bits {
   static constexpr size_t bitdepth = 14;
   static size_t MaxEncodedBitsPerSample() { return 23; }
   static constexpr size_t kInputBytes = 2;
+  static constexpr bool kCanUseMinMaxPred = false;
   using pixel_t = int16_t;
   using upixel_t = uint16_t;
 
   static void PrepareForSimd(const uint8_t* nbits, const uint8_t* bits,
-                             size_t n, uint8_t* nbits_simd,
-                             uint8_t* bits_simd) {
+                             size_t n, uint8_t* nbits_simd, uint8_t* bits_simd,
+                             uint8_t* /*pow2_simd*/) {
     assert(n == 17);
     CheckHuffmanBitsSIMD(bits[15], nbits[15], bits[16], nbits[16]);
     memcpy(nbits_simd, nbits, 16);
@@ -2841,9 +2997,11 @@ struct Exactly14Bits {
   }
 
 #ifdef FJXL_GENERIC_SIMD
-  static void EncodeChunkSimd(upixel_t* residuals, size_t n, size_t skip,
-                              const uint8_t* raw_nbits_simd,
-                              const uint8_t* raw_bits_simd, BitWriter& output) {
+  template <bool full_chunk>
+  static FJXL_INLINE void EncodeChunkSimd(
+      upixel_t* residuals, size_t n, size_t skip,
+      const SIMDVec16& raw_nbits_vec, const SIMDVec16& raw_bits_vec,
+      const SIMDVec16& /*raw_pow2_vec*/, BitWriter& output) {
     Bits32 bits32[2 * kChunkSize / SIMDVec16::kLanes];
     alignas(64) uint16_t bits[SIMDVec16::kLanes];
     alignas(64) uint16_t nbits[SIMDVec16::kLanes];
@@ -2852,11 +3010,18 @@ struct Exactly14Bits {
     alignas(64) uint16_t token[SIMDVec16::kLanes];
     for (size_t i = 0; i < kChunkSize; i += SIMDVec16::kLanes) {
       TokenizeSIMD(residuals + i, token, nbits, bits);
-      HuffmanSIMD14(token, raw_nbits_simd, raw_bits_simd, nbits_huff,
-                    bits_huff);
-      StoreSIMDUpTo14(nbits, bits, nbits_huff, bits_huff, std::max(n, i) - i,
-                      std::max(skip, i) - i,
-                      bits32 + 2 * i / SIMDVec16::kLanes);
+      SIMDVec16 token_cap = SIMDVec16::Val(15);
+      SIMDVec16 tok = SIMDVec16::Load(token);
+      SIMDVec16 tok_index = tok.Min(token_cap).PrepareForU8Lookup();
+      SIMDVec16 huff_bits_pre = tok_index.U8LookupVec(raw_bits_vec);
+      Mask16 needs_high_bit = tok.Eq(SIMDVec16::Val(16));
+      SIMDVec16 huff_bits = needs_high_bit.IfThenElse(
+          huff_bits_pre.Or(SIMDVec16::Val(128)), huff_bits_pre);
+      huff_bits.Store(bits_huff);
+      tok_index.U8LookupVec(raw_nbits_vec).Store(nbits_huff);
+      StoreSIMDUpTo14<full_chunk>(nbits, bits, nbits_huff, bits_huff,
+                                  std::max(n, i) - i, std::max(skip, i) - i,
+                                  bits32 + 2 * i / SIMDVec16::kLanes);
     }
     StoreToWriter<2 * kChunkSize / SIMDVec16::kLanes>(bits32, output);
   }
@@ -2885,12 +3050,13 @@ struct MoreThan14Bits {
   };
   static size_t MaxEncodedBitsPerSample() { return 25; }
   static constexpr size_t kInputBytes = 2;
+  static constexpr bool kCanUseMinMaxPred = true;
   using pixel_t = int32_t;
   using upixel_t = uint32_t;
 
   static void PrepareForSimd(const uint8_t* nbits, const uint8_t* bits,
-                             size_t n, uint8_t* nbits_simd,
-                             uint8_t* bits_simd) {
+                             size_t n, uint8_t* nbits_simd, uint8_t* bits_simd,
+                             uint8_t* /*pow2_simd*/) {
     assert(n == 19);
     CheckHuffmanBitsSIMD(bits[13], nbits[13], bits[14], nbits[14]);
     CheckHuffmanBitsSIMD(bits[15], nbits[15], bits[16], nbits[16]);
@@ -2906,9 +3072,11 @@ struct MoreThan14Bits {
   }
 
 #ifdef FJXL_GENERIC_SIMD
-  static void EncodeChunkSimd(upixel_t* residuals, size_t n, size_t skip,
-                              const uint8_t* raw_nbits_simd,
-                              const uint8_t* raw_bits_simd, BitWriter& output) {
+  template <bool full_chunk>
+  static FJXL_INLINE void EncodeChunkSimd(
+      upixel_t* residuals, size_t n, size_t skip,
+      const SIMDVec16& raw_nbits_vec, const SIMDVec16& raw_bits_vec,
+      const SIMDVec16& /*raw_pow2_vec*/, BitWriter& output) {
     Bits32 bits32[2 * kChunkSize / SIMDVec16::kLanes];
     alignas(64) uint32_t bits[SIMDVec16::kLanes];
     alignas(64) uint32_t nbits[SIMDVec16::kLanes];
@@ -2917,11 +3085,20 @@ struct MoreThan14Bits {
     alignas(64) uint16_t token[SIMDVec16::kLanes];
     for (size_t i = 0; i < kChunkSize; i += SIMDVec16::kLanes) {
       TokenizeSIMD(residuals + i, token, nbits, bits);
-      HuffmanSIMDAbove14(token, raw_nbits_simd, raw_bits_simd, nbits_huff,
-                         bits_huff);
-      StoreSIMDAbove14(nbits, bits, nbits_huff, bits_huff, std::max(n, i) - i,
-                       std::max(skip, i) - i,
-                       bits32 + 2 * i / SIMDVec16::kLanes);
+      SIMDVec16 tok = SIMDVec16::Load(token);
+      Mask16 above = tok.Gt(SIMDVec16::Val(12));
+      SIMDVec16 remap_tok = above.IfThenElse(tok.HAdd(SIMDVec16::Val(13)), tok);
+      SIMDVec16 tok_index = remap_tok.PrepareForU8Lookup();
+      SIMDVec16 huff_bits_pre = tok_index.U8LookupVec(raw_bits_vec);
+      Mask16 needs_high_bit =
+          above.And(tok.Eq(tok.And(SIMDVec16::Val(0xFFFE))));
+      SIMDVec16 huff_bits = needs_high_bit.IfThenElse(
+          huff_bits_pre.Or(SIMDVec16::Val(128)), huff_bits_pre);
+      huff_bits.Store(bits_huff);
+      tok_index.U8LookupVec(raw_nbits_vec).Store(nbits_huff);
+      StoreSIMDAbove14<full_chunk>(nbits, bits, nbits_huff, bits_huff,
+                                   std::max(n, i) - i, std::max(skip, i) - i,
+                                   bits32 + 2 * i / SIMDVec16::kLanes);
     }
     StoreToWriter<2 * kChunkSize / SIMDVec16::kLanes>(bits32, output);
   }
@@ -3039,7 +3216,12 @@ template <typename BitDepth>
 struct ChunkEncoder {
   void PrepareForSimd() {
     BitDepth::PrepareForSimd(code->raw_nbits, code->raw_bits, code->numraw,
-                             raw_nbits_simd, raw_bits_simd);
+                             raw_nbits_simd, raw_bits_simd, raw_pow2_simd);
+#ifdef FJXL_GENERIC_SIMD
+    raw_nbits_vec = SIMDVec16::LoadU8Table(raw_nbits_simd);
+    raw_bits_vec = SIMDVec16::LoadU8Table(raw_bits_simd);
+    raw_pow2_vec = SIMDVec16::LoadU8Table(raw_pow2_simd);
+#endif
   }
   FJXL_INLINE static void EncodeRle(size_t count, const PrefixCode& code,
                                     BitWriter& output) {
@@ -3057,12 +3239,15 @@ struct ChunkEncoder {
     }
   }
 
+  template <bool full_chunk = false>
   FJXL_INLINE void Chunk(size_t run, typename BitDepth::upixel_t* residuals,
                          size_t skip, size_t n) {
-    EncodeRle(run, *code, *output);
+    if (!full_chunk) {
+      EncodeRle(run, *code, *output);
+    }
 #ifdef FJXL_GENERIC_SIMD
-    BitDepth::EncodeChunkSimd(residuals, n, skip, raw_nbits_simd, raw_bits_simd,
-                              *output);
+    BitDepth::template EncodeChunkSimd<full_chunk>(
+        residuals, n, skip, raw_nbits_vec, raw_bits_vec, raw_pow2_vec, *output);
 #else
     GenericEncodeChunk(residuals, n, skip, *code, *output);
 #endif
@@ -3074,6 +3259,12 @@ struct ChunkEncoder {
   BitWriter* output;
   alignas(64) uint8_t raw_nbits_simd[16] = {};
   alignas(64) uint8_t raw_bits_simd[16] = {};
+  alignas(64) uint8_t raw_pow2_simd[16] = {};
+#ifdef FJXL_GENERIC_SIMD
+  SIMDVec16 raw_nbits_vec;
+  SIMDVec16 raw_bits_vec;
+  SIMDVec16 raw_pow2_vec;
+#endif
 };
 
 template <typename BitDepth>
@@ -3087,11 +3278,15 @@ struct ChunkSampleCollector {
     lz77_counts_[token]++;
   }
 
+  template <bool full_chunk = false>
   FJXL_INLINE void Chunk(size_t run, typename BitDepth::upixel_t* residuals,
                          size_t skip, size_t n) {
     // Run is broken. Encode the run and encode the individual vector.
-    Rle(run, lz77_counts);
-    for (size_t ix = skip; ix < n; ix++) {
+    if (!full_chunk) {
+      Rle(run, lz77_counts);
+    }
+    for (size_t ix = full_chunk ? 0 : skip; ix < (full_chunk ? kChunkSize : n);
+         ix++) {
       unsigned token, nbits, bits;
       EncodeHybridUint000(residuals[ix], &token, &nbits, &bits);
       raw_counts[token]++;
@@ -3115,9 +3310,10 @@ struct ChannelRowProcessor {
   using upixel_t = typename BitDepth::upixel_t;
   using pixel_t = typename BitDepth::pixel_t;
   T* t;
-  void ProcessChunk(const pixel_t* row, const pixel_t* row_left,
-                    const pixel_t* row_top, const pixel_t* row_topleft,
-                    size_t n) {
+  template <bool full_n>
+  FJXL_INLINE void ProcessChunk(const pixel_t* row, const pixel_t* row_left,
+                                const pixel_t* row_top,
+                                const pixel_t* row_topleft, size_t n) {
     alignas(64) upixel_t residuals[kChunkSize] = {};
     size_t prefix_size = 0;
     size_t required_prefix_size = 0;
@@ -3125,9 +3321,9 @@ struct ChannelRowProcessor {
     constexpr size_t kNum =
         sizeof(pixel_t) == 2 ? SIMDVec16::kLanes : SIMDVec32::kLanes;
     for (size_t ix = 0; ix < kChunkSize; ix += kNum) {
-      size_t c =
-          PredictPixels<simd_t<pixel_t>>(row + ix, row_left + ix, row_top + ix,
-                                         row_topleft + ix, residuals + ix);
+      size_t c = PredictPixels<simd_t<pixel_t>, BitDepth::kCanUseMinMaxPred>(
+          row + ix, row_left + ix, row_top + ix, row_topleft + ix,
+          residuals + ix);
       prefix_size =
           prefix_size == required_prefix_size ? prefix_size + c : prefix_size;
       required_prefix_size += kNum;
@@ -3154,26 +3350,33 @@ struct ChannelRowProcessor {
       required_prefix_size += 1;
     }
 #endif
-    prefix_size = std::min(n, prefix_size);
-    if (prefix_size == n && (run > 0 || prefix_size > kLZ77MinLength)) {
+    const size_t cur_n = full_n ? kChunkSize : n;
+    prefix_size = full_n ? prefix_size : std::min(cur_n, prefix_size);
+    if (prefix_size == cur_n && (run > 0 || prefix_size > kLZ77MinLength)) {
       // Run continues, nothing to do.
       run += prefix_size;
     } else if (prefix_size + run > kLZ77MinLength) {
       // Run is broken. Encode the run and encode the individual vector.
-      t->Chunk(run + prefix_size, residuals, prefix_size, n);
+      t->template Chunk<false>(run + prefix_size, residuals, prefix_size,
+                               cur_n);
       run = 0;
     } else {
       // There was no run to begin with.
-      t->Chunk(0, residuals, 0, n);
+      t->template Chunk<full_n>(0, residuals, 0, cur_n);
     }
   }
 
   void ProcessRow(const pixel_t* row, const pixel_t* row_left,
                   const pixel_t* row_top, const pixel_t* row_topleft,
                   size_t xs) {
-    for (size_t x = 0; x < xs; x += kChunkSize) {
-      ProcessChunk(row + x, row_left + x, row_top + x, row_topleft + x,
-                   std::min(kChunkSize, xs - x));
+    size_t x = 0;
+    for (; x + kChunkSize <= xs; x += kChunkSize) {
+      ProcessChunk<true>(row + x, row_left + x, row_top + x, row_topleft + x,
+                         kChunkSize);
+    }
+    if (x < xs) {
+      ProcessChunk<false>(row + x, row_left + x, row_top + x, row_topleft + x,
+                          xs - x);
     }
   }
 
@@ -3431,20 +3634,19 @@ void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
 
   constexpr size_t kAlign = 64;
   constexpr size_t kAlignPixels = kAlign / sizeof(pixel_t);
-
-  auto align = [=](pixel_t* ptr) {
-    size_t offset = reinterpret_cast<size_t>(ptr) % kAlign;
-    if (offset) {
-      ptr += offset / sizeof(pixel_t);
-    }
-    return ptr;
-  };
+  static_assert((kPadding * sizeof(pixel_t)) % kAlign == 0,
+                "kPadding must preserve 64-byte alignment");
 
   constexpr size_t kNumPx =
-      (256 + kPadding * 2 + kAlignPixels + kAlignPixels - 1) / kAlignPixels *
-      kAlignPixels;
+      (256 + kPadding * 2 + kAlignPixels - 1) / kAlignPixels * kAlignPixels;
 
-  std::vector<std::array<std::array<pixel_t, kNumPx>, 2>> group_data(nb_chans);
+  // Reuse a 64-byte aligned per-thread buffer to avoid per-group heap
+  // allocations while keeping stack frames below -Wframe-larger-than.
+  alignas(64) thread_local uint8_t
+      tl_group_buf[4 * 2 * 352 * sizeof(int32_t)];
+  static_assert(sizeof(pixel_t) * 4 * 2 * kNumPx <= sizeof(tl_group_buf),
+                "tl_group_buf too small");
+  pixel_t* group_base = reinterpret_cast<pixel_t*>(tl_group_buf);
 
   for (size_t y = 0; y < ys; y++) {
     const auto rgba_row =
@@ -3452,8 +3654,8 @@ void ProcessImageArea(const unsigned char* rgba, size_t x0, size_t y0,
     pixel_t* crow[4] = {};
     pixel_t* prow[4] = {};
     for (size_t i = 0; i < nb_chans; i++) {
-      crow[i] = align(&group_data[i][y & 1][kPadding]);
-      prow[i] = align(&group_data[i][(y - 1) & 1][kPadding]);
+      crow[i] = group_base + (i * 2 + (y & 1)) * kNumPx + kPadding;
+      prow[i] = group_base + (i * 2 + ((y - 1) & 1)) * kNumPx + kPadding;
     }
 
     // Pre-fill rows with YCoCg converted pixels.
@@ -3581,7 +3783,7 @@ void ProcessImageAreaPalette(const unsigned char* rgba, size_t x0, size_t y0,
                              size_t nb_chans, Processor* processors) {
   constexpr size_t kPadding = 32;
 
-  std::vector<std::array<int16_t, 256 + kPadding * 2>> group_data(2);
+  alignas(64) int16_t group_data[2][256 + kPadding * 2];
   Processor& row_encoder = processors[0];
 
   for (size_t y = 0; y < ys; y++) {
@@ -3762,35 +3964,42 @@ bool PrepareDCGlobalPalette(bool is_single_group, size_t width, size_t height,
 
 template <size_t nb_chans>
 bool detect_palette(const unsigned char* r, size_t width,
-                    std::vector<uint32_t>& palette) {
+                    std::vector<uint32_t>& palette, int& unique_colors) {
   size_t x = 0;
   bool collided = false;
-  // this is just an unrolling of the next loop
+  uint32_t* pal = palette.data();
+  constexpr uint32_t kChanMask =
+      nb_chans == 4 ? 0xFFFFFFFFu : ((uint32_t{1} << (8 * nb_chans)) - 1u);
+  // Safe 4-byte unaligned loads while at least 4 bytes remain from (x+7).
   size_t look_ahead = 7 + ((nb_chans == 1) ? 3 : ((nb_chans < 4) ? 1 : 0));
   for (; x + look_ahead < width; x += 8) {
-    uint32_t p[8] = {}, index[8];
+    uint32_t p[8], index[8];
     for (int i = 0; i < 8; i++) {
-      for (int j = 0; j < 4; ++j) {
-        p[i] |= r[(x + i) * nb_chans + j] << (8 * j);
-      }
+      uint32_t raw;
+      memcpy(&raw, r + (x + i) * nb_chans, 4);
+      p[i] = raw & kChanMask;
+      index[i] = pixel_hash(p[i]);
     }
-    for (int i = 0; i < 8; i++) p[i] &= ((1llu << (8 * nb_chans)) - 1);
-    for (int i = 0; i < 8; i++) index[i] = pixel_hash(p[i]);
     for (int i = 0; i < 8; i++) {
-      collided |= (palette[index[i]] != 0 && p[i] != palette[index[i]]);
-      palette[index[i]] = p[i];
+      uint32_t existing = pal[index[i]];
+      collided |= (existing != 0 && p[i] != existing);
+      unique_colors += (existing == 0 && p[i] != 0);
+      pal[index[i]] = p[i];
     }
+    if (collided || unique_colors >= kMaxColors) return true;
   }
   for (; x < width; x++) {
     uint32_t p = 0;
     for (size_t i = 0; i < nb_chans; ++i) {
-      p |= r[x * nb_chans + i] << (8 * i);
+      p |= static_cast<uint32_t>(r[x * nb_chans + i]) << (8 * i);
     }
     uint32_t index = pixel_hash(p);
-    collided |= (palette[index] != 0 && p != palette[index]);
-    palette[index] = p;
+    uint32_t existing = pal[index];
+    collided |= (existing != 0 && p != existing);
+    unique_colors += (existing == 0 && p != 0);
+    pal[index] = p;
   }
-  return collided;
+  return collided || unique_colors >= kMaxColors;
 }
 
 template <typename BitDepth>
@@ -3801,32 +4010,45 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   assert(width != 0);
   assert(height != 0);
 
-  // Count colors to try palette
-  std::vector<uint32_t> palette(kHashSize);
-  std::vector<int16_t> lookup(kHashSize);
-  lookup[0] = 0;
+  // Count colors to try palette using a reusable thread_local hash table to
+  // avoid a 256 KiB heap alloc + 64 page faults on every 8-bit encode.
+  thread_local std::vector<uint32_t> tl_palette;
+  std::vector<int16_t> lookup;
   int pcolors = 0;
   bool collided = effort < 2 || bitdepth.bitdepth != 8 || !oneshot;
-  for (size_t y0 = 0; y0 < height && !collided; y0 += 256) {
-    size_t ys = std::min<size_t>(height - y0, 256);
-    for (size_t x0 = 0; x0 < width && !collided; x0 += 256) {
-      size_t xs = std::min<size_t>(width - x0, 256);
-      size_t stride;
-      // TODO(szabadka): Add RAII wrapper around this.
-      const void* buffer = input.get_color_channel_data_at(input.opaque, x0, y0,
-                                                           xs, ys, &stride);
-      if (buffer == nullptr) return nullptr;
-      auto rgba = reinterpret_cast<const unsigned char*>(buffer);
-      for (size_t y = 0; y < ys && !collided; y++) {
-        const unsigned char* r = rgba + stride * y;
-        if (nb_chans == 1) collided = detect_palette<1>(r, xs, palette);
-        if (nb_chans == 2) collided = detect_palette<2>(r, xs, palette);
-        if (nb_chans == 3) collided = detect_palette<3>(r, xs, palette);
-        if (nb_chans == 4) collided = detect_palette<4>(r, xs, palette);
+  if (!collided) {
+    if (tl_palette.size() != kHashSize) {
+      tl_palette.assign(kHashSize, 0);
+    } else {
+      memset(tl_palette.data(), 0, kHashSize * sizeof(uint32_t));
+    }
+    int unique_colors = 0;
+    for (size_t y0 = 0; y0 < height && !collided; y0 += 256) {
+      size_t ys = std::min<size_t>(height - y0, 256);
+      for (size_t x0 = 0; x0 < width && !collided; x0 += 256) {
+        size_t xs = std::min<size_t>(width - x0, 256);
+        size_t stride;
+        // TODO(szabadka): Add RAII wrapper around this.
+        const void* buffer = input.get_color_channel_data_at(input.opaque, x0,
+                                                             y0, xs, ys, &stride);
+        if (buffer == nullptr) return nullptr;
+        auto rgba = reinterpret_cast<const unsigned char*>(buffer);
+        for (size_t y = 0; y < ys && !collided; y++) {
+          const unsigned char* r = rgba + stride * y;
+          if (nb_chans == 1)
+            collided = detect_palette<1>(r, xs, tl_palette, unique_colors);
+          if (nb_chans == 2)
+            collided = detect_palette<2>(r, xs, tl_palette, unique_colors);
+          if (nb_chans == 3)
+            collided = detect_palette<3>(r, xs, tl_palette, unique_colors);
+          if (nb_chans == 4)
+            collided = detect_palette<4>(r, xs, tl_palette, unique_colors);
+        }
+        input.release_buffer(input.opaque, buffer);
       }
-      input.release_buffer(input.opaque, buffer);
     }
   }
+  std::vector<uint32_t>& palette = tl_palette;
   int nb_entries = 0;
   if (!collided) {
     pcolors = 1;  // always have all-zero as a palette color
@@ -3856,6 +4078,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     }
   }
   if (!collided) {
+    lookup.resize(kHashSize, 0);
     std::sort(
         palette.begin(), palette.begin() + nb_entries,
         [&nb_chans](uint32_t ap, uint32_t bp) {
@@ -4002,7 +4225,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   frame_state->big_endian = big_endian;
   frame_state->effort = effort;
   frame_state->collided = collided;
-  frame_state->lookup = lookup;
+  frame_state->lookup = std::move(lookup);
 
   frame_state->group_data = std::vector<std::array<BitWriter, 4>>(num_groups);
   frame_state->group_sizes.resize(num_groups);
