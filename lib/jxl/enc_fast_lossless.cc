@@ -963,6 +963,37 @@ __attribute__((target("avx512vbmi2"))) static size_t AppendBytesWithBitOffset(
 }
 #endif
 
+#if FJXL_ENABLE_AVX2
+__attribute__((target("avx,avx2"))) static size_t AppendBytesWithBitOffsetAVX2(
+    const uint8_t* __restrict data, size_t n, size_t bit_buffer_nbits,
+    unsigned char* __restrict output, uint64_t& bit_buffer) {
+  if (n < 40) {
+    return 0;
+  }
+  const size_t lshift = bit_buffer_nbits;
+  const size_t rshift = 64 - lshift;
+  // First 8 bytes seed the stream using incoming `bit_buffer`.
+  uint64_t first;
+  memcpy(&first, data, 8);
+  uint64_t out0 = bit_buffer | (first << lshift);
+  memcpy(output, &out0, 8);
+
+  const __m128i v_lshift = _mm_cvtsi64_si128(static_cast<int64_t>(lshift));
+  const __m128i v_rshift = _mm_cvtsi64_si128(static_cast<int64_t>(rshift));
+  size_t i = 8;
+  for (; i + 32 <= n; i += 32) {
+    __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+    __m256i prev =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i - 8));
+    __m256i out = _mm256_or_si256(_mm256_sll_epi64(cur, v_lshift),
+                                  _mm256_srl_epi64(prev, v_rshift));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + i), out);
+  }
+  bit_buffer = data[i - 1] >> (8 - bit_buffer_nbits);
+  return i;
+}
+#endif
+
 size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
                                   unsigned char* output, size_t output_size) {
   assert(output_size >= 32);
@@ -973,6 +1004,11 @@ size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
 #if FJXL_ENABLE_AVX512
   if (HasCpuFeature(CpuFeature::kVBMI2)) {
     append_bytes_with_bit_offset = AppendBytesWithBitOffset;
+  }
+#endif
+#if FJXL_ENABLE_AVX2
+  if (!append_bytes_with_bit_offset && HasCpuFeature(CpuFeature::kAVX2)) {
+    append_bytes_with_bit_offset = AppendBytesWithBitOffsetAVX2;
   }
 #endif
 
