@@ -157,6 +157,19 @@ struct ANSCode {
   size_t max_num_bits = 0;
   JxlMemoryManager* memory_manager;
   void UpdateMaxNumBits(size_t ctx, size_t symbol);
+
+  bool IsHuffRleOnly() const {
+    if (!lz77.enabled || !use_prefix_code) return false;
+    const size_t ctx = lz77.nonserialized_distance_context;
+    if (ctx >= huffman_data.size() || ctx >= uint_config.size()) return false;
+    if (uint_config[ctx].split_token > 1) return false;
+    const auto& table = huffman_data[ctx].table_;
+    if (table.empty()) return false;
+    for (size_t i = 0; i < (1u << kHuffmanTableBits); i++) {
+      if (table[i].bits != 0 || table[i].value != 1) return false;
+    }
+    return true;
+  }
 };
 
 class ANSSymbolReader {
@@ -165,7 +178,8 @@ class ANSSymbolReader {
   ANSSymbolReader() = default;
   static StatusOr<ANSSymbolReader> Create(const ANSCode* code,
                                           BitReader* JXL_RESTRICT br,
-                                          size_t distance_multiplier = 0);
+                                          size_t distance_multiplier = 0,
+                                          bool allocate_lz77_window = true);
 
   JXL_INLINE size_t ReadSymbolANSWithoutRefill(const size_t histo_idx,
                                                BitReader* JXL_RESTRICT br) {
@@ -278,16 +292,16 @@ class ANSSymbolReader {
     *value = ReadHybridUintConfig(configs[ctx], token, br);
   }
   bool IsHuffRleOnly() const {
-    if (lz77_window_ == nullptr) return false;
+    if (!lz77_enabled_) return false;
     if (!use_prefix_code_) return false;
-    for (size_t i = 0; i < kHuffmanTableBits; i++) {
+    for (size_t i = 0; i < (1u << kHuffmanTableBits); i++) {
       if (huffman_data_[lz77_ctx_].table_[i].bits) return false;
       if (huffman_data_[lz77_ctx_].table_[i].value != 1) return false;
     }
     if (configs[lz77_ctx_].split_token > 1) return false;
     return true;
   }
-  bool UsesLZ77() { return lz77_window_ != nullptr; }
+  bool UsesLZ77() const { return lz77_enabled_; }
 
   // Takes a *clustered* idx. Inlined, for use in hot paths.
   template <bool uses_lz77>
@@ -482,6 +496,7 @@ class ANSSymbolReader {
   // initialization.
   AlignedMemory lz77_window_storage_;
   uint32_t* lz77_window_ = nullptr;
+  bool lz77_enabled_ = false;
   uint32_t num_decoded_ = 0;
   uint32_t num_to_copy_ = 0;
   uint32_t copy_pos_ = 0;

@@ -28,7 +28,7 @@ struct HuffmanDecodingData {
   JXL_INLINE uint16_t ReadSymbol(BitReader* br) const {
     size_t n_bits;
     const HuffmanCode* table = table_.data();
-    table += br->PeekBits(kHuffmanTableBits);
+    table += br->PeekFixedBits<kHuffmanTableBits>();
     n_bits = table->bits;
     if (n_bits > kHuffmanTableBits) {
       br->Consume(kHuffmanTableBits);

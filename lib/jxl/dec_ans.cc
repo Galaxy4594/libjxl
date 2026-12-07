@@ -377,9 +377,10 @@ Status DecodeHistograms(JxlMemoryManager* memory_manager, BitReader* br,
 
 StatusOr<ANSSymbolReader> ANSSymbolReader::Create(const ANSCode* code,
                                                   BitReader* JXL_RESTRICT br,
-                                                  size_t distance_multiplier) {
+                                                  size_t distance_multiplier,
+                                                  bool allocate_lz77_window) {
   AlignedMemory lz77_window_storage;
-  if (code->lz77.enabled) {
+  if (code->lz77.enabled && allocate_lz77_window) {
     JxlMemoryManager* memory_manager = code->memory_manager;
     JXL_ASSIGN_OR_RETURN(
         lz77_window_storage,
@@ -407,14 +408,18 @@ ANSSymbolReader::ANSSymbolReader(const ANSCode* code,
     state_ = (ANS_SIGNATURE << 16u);
   }
   if (!code->lz77.enabled) return;
+  lz77_enabled_ = true;
   lz77_window_ = lz77_window_storage_.address<uint32_t>();
   lz77_ctx_ = code->lz77.nonserialized_distance_context;
   lz77_length_uint_ = code->lz77.length_uint_config;
   lz77_threshold_ = code->lz77.min_symbol;
   lz77_min_length_ = code->lz77.min_length;
-  num_special_distances_ = distance_multiplier == 0 ? 0 : kNumSpecialDistances;
-  for (size_t i = 0; i < num_special_distances_; i++) {
-    special_distances_[i] = SpecialDistance(i, distance_multiplier);
+  if (lz77_window_ != nullptr) {
+    num_special_distances_ =
+        distance_multiplier == 0 ? 0 : kNumSpecialDistances;
+    for (size_t i = 0; i < num_special_distances_; i++) {
+      special_distances_[i] = SpecialDistance(i, distance_multiplier);
+    }
   }
 }
 

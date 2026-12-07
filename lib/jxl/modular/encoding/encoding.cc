@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <queue>
 #include <utility>
 #include <vector>
@@ -146,14 +148,12 @@ FlatTree FilterTree(const Tree &global_tree,
 
 namespace detail {
 template <bool uses_lz77>
-Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
-                                 const std::vector<uint8_t> &context_map,
-                                 const Tree &global_tree,
-                                 const weighted::Header &wp_header,
-                                 pixel_type chan, size_t group_id,
-                                 TreeLut<uint8_t, false, false> &tree_lut,
-                                 Image *image, uint32_t &fl_run,
-                                 uint32_t &fl_v) {
+Status DecodeModularChannelMAANS(
+    BitReader *br, ANSSymbolReader *reader,
+    const std::vector<uint8_t> &context_map, const Tree &global_tree,
+    const weighted::Header &wp_header, pixel_type chan, size_t group_id,
+    std::unique_ptr<TreeLut<uint8_t, false, false>> &tree_lut, Image *image,
+    uint32_t &fl_run, uint32_t &fl_v, bool global_tree_is_all_gradient_noop) {
   JxlMemoryManager *memory_manager = image->memory_manager();
   Channel &channel = image->channel[chan];
 
@@ -190,24 +190,6 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
     // if it overflows, it overflows, and we have a problem anyway
     return val * multiplier + offset;
   };
-
-  // True iff every decision node in global_tree splits on a static property
-  // (channel or group_id) and every leaf has Gradient predictor with identity
-  // transform. When this holds, all channels collapse to a single-leaf
-  // Gradient+noop tree regardless of channel index, so the shared fl_run/fl_v
-  // RLE state remains consistent across channel calls.
-  const bool global_tree_is_all_gradient_noop = [&] {
-    for (const auto& n : global_tree) {
-      if (n.property == -1) {
-        if (n.predictor != Predictor::Gradient || n.predictor_offset != 0 ||
-            n.multiplier != 1)
-          return false;
-      } else if (n.property >= kNumStaticProperties) {
-        return false;
-      }
-    }
-    return true;
-  }();
 
   if (tree.size() == 1) {
     // special optimized case: no meta-adaptation, so no need
@@ -255,36 +237,96 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
     } else if (uses_lz77 && reader->IsHuffRleOnly() &&
                global_tree_is_all_gradient_noop) {
       JXL_DEBUG_V(8, "Gradient RLE (fjxl) very fast track.");
-      pixel_type_w sv = UnpackSigned(fl_v);
-      for (size_t y = 0; y < channel.h; y++) {
-        pixel_type *JXL_RESTRICT r = channel.Row(y);
-        const pixel_type *JXL_RESTRICT rtop = (y ? channel.Row(y - 1) : r - 1);
-        const pixel_type *JXL_RESTRICT rtopleft =
-            (y ? channel.Row(y - 1) - 1 : r - 1);
-        pixel_type_w guess_0 = (y ? rtop[0] : 0);
-        if (fl_run == 0) {
-          reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &fl_v,
-                                                     &fl_run);
-          sv = UnpackSigned(fl_v);
+      uint32_t run = fl_run;
+      uint32_t v = fl_v;
+      pixel_type_w sv = UnpackSigned(v);
+      const size_t w = channel.w;
+      const size_t h = channel.h;
+      // Row 0: top == topleft == left.
+      {
+        pixel_type *JXL_RESTRICT r = channel.Row(0);
+        if (run == 0) {
+          reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &v, &run);
+          sv = UnpackSigned(v);
         } else {
-          fl_run--;
+          run--;
         }
-        r[0] = sv + guess_0;
-        for (size_t x = 1; x < channel.w; x++) {
-          pixel_type left = r[x - 1];
-          pixel_type top = rtop[x];
-          pixel_type topleft = rtopleft[x];
-          pixel_type_w guess = ClampedGradient(top, left, topleft);
-          if (!fl_run) {
-            reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &fl_v,
-                                                       &fl_run);
-            sv = UnpackSigned(fl_v);
+        pixel_type left = static_cast<pixel_type>(sv);
+        r[0] = left;
+        size_t x = 1;
+        while (x < w) {
+          if (JXL_UNLIKELY(run > 0)) {
+            const size_t len = std::min<size_t>(run, w - x);
+            run -= static_cast<uint32_t>(len);
+            if (sv == 0) {
+              std::fill(r + x, r + x + len, left);
+              x += len;
+            } else {
+              const size_t end = x + len;
+              for (; x < end; x++) {
+                left = static_cast<pixel_type>(sv + left);
+                r[x] = left;
+              }
+            }
           } else {
-            fl_run--;
+            reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &v, &run);
+            sv = UnpackSigned(v);
+            left = static_cast<pixel_type>(sv + left);
+            r[x] = left;
+            x++;
           }
-          r[x] = sv + guess;
         }
       }
+      for (size_t y = 1; y < h; y++) {
+        pixel_type *JXL_RESTRICT r = channel.Row(y);
+        const pixel_type *JXL_RESTRICT rtop = channel.Row(y - 1);
+        if (JXL_UNLIKELY(run >= w && sv == 0)) {
+          memcpy(r, rtop, w * sizeof(pixel_type));
+          run -= static_cast<uint32_t>(w);
+          continue;
+        }
+        if (run == 0) {
+          reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &v, &run);
+          sv = UnpackSigned(v);
+        } else {
+          run--;
+        }
+        pixel_type topleft = rtop[0];
+        pixel_type left = static_cast<pixel_type>(sv + topleft);
+        r[0] = left;
+        size_t x = 1;
+        while (x < w) {
+          if (JXL_UNLIKELY(run > 0)) {
+            const size_t len = std::min<size_t>(run, w - x);
+            run -= static_cast<uint32_t>(len);
+            if (sv == 0 && left == topleft) {
+              memcpy(r + x, rtop + x, len * sizeof(pixel_type));
+              x += len;
+              left = topleft = rtop[x - 1];
+            } else {
+              const size_t end = x + len;
+              for (; x < end; x++) {
+                const pixel_type top = rtop[x];
+                left = static_cast<pixel_type>(
+                    sv + ClampedGradient(top, left, topleft));
+                r[x] = left;
+                topleft = top;
+              }
+            }
+          } else {
+            reader->ReadHybridUintClusteredHuffRleOnly(ctx_id, br, &v, &run);
+            sv = UnpackSigned(v);
+            const pixel_type top = rtop[x];
+            left = static_cast<pixel_type>(
+                sv + ClampedGradient(top, left, topleft));
+            r[x] = left;
+            topleft = top;
+            x++;
+          }
+        }
+      }
+      fl_run = run;
+      fl_v = v;
       return true;
     } else if (predictor == Predictor::Gradient && offset == 0 &&
                multiplier == 1) {
@@ -308,11 +350,16 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
 
   // Check if this tree is a WP-only tree with a small enough property value
   // range.
-  if (is_wp_only) {
-    is_wp_only = TreeToLookupTable(tree, tree_lut);
-  }
-  if (is_gradient_only) {
-    is_gradient_only = TreeToLookupTable(tree, tree_lut);
+  if (is_wp_only || is_gradient_only) {
+    if (!tree_lut) {
+      tree_lut = jxl::make_unique<TreeLut<uint8_t, false, false>>();
+    }
+    if (is_wp_only) {
+      is_wp_only = TreeToLookupTable(tree, *tree_lut);
+    }
+    if (is_gradient_only) {
+      is_gradient_only = TreeToLookupTable(tree, *tree_lut);
+    }
   }
 
   if (is_gradient_only) {
@@ -329,7 +376,7 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
             static_cast<uint32_t>(top + left - topleft));
         uint32_t pos = kPropRangeFast +
                        jxl::Clamp1(prop, -kPropRangeFast, kPropRangeFast - 1);
-        uint32_t ctx_id = tree_lut.context_lookup[pos];
+        uint32_t ctx_id = tree_lut->context_lookup[pos];
         uint64_t v =
             reader->ReadHybridUintClusteredMaybeInlined<uses_lz77>(ctx_id, br);
         r[x] = make_pixel(v, 1, guess);
@@ -360,7 +407,7 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
         uint32_t pos =
             kPropRangeFast +
             jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
-        uint32_t ctx_id = tree_lut.context_lookup[pos];
+        uint32_t ctx_id = tree_lut->context_lookup[pos];
         uint64_t v =
             reader->ReadHybridUintClusteredInlined<uses_lz77>(ctx_id, br);
         r[x] = make_pixel(v, 1, guess);
@@ -374,7 +421,7 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
         uint32_t pos =
             kPropRangeFast +
             jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
-        uint32_t ctx_id = tree_lut.context_lookup[pos];
+        uint32_t ctx_id = tree_lut->context_lookup[pos];
         uint64_t v =
             reader->ReadHybridUintClusteredInlined<uses_lz77>(ctx_id, br);
         r[x] = make_pixel(v, 1, guess);
@@ -388,7 +435,7 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
         uint32_t pos =
             kPropRangeFast +
             jxl::Clamp1(properties[0], -kPropRangeFast, kPropRangeFast - 1);
-        uint32_t ctx_id = tree_lut.context_lookup[pos];
+        uint32_t ctx_id = tree_lut->context_lookup[pos];
         uint64_t v =
             reader->ReadHybridUintClusteredInlined<uses_lz77>(ctx_id, br);
         r[x] = make_pixel(v, 1, guess);
@@ -505,22 +552,20 @@ Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
 }
 }  // namespace detail
 
-Status DecodeModularChannelMAANS(BitReader *br, ANSSymbolReader *reader,
-                                 const std::vector<uint8_t> &context_map,
-                                 const Tree &global_tree,
-                                 const weighted::Header &wp_header,
-                                 pixel_type chan, size_t group_id,
-                                 TreeLut<uint8_t, false, false> &tree_lut,
-                                 Image *image, uint32_t &fl_run,
-                                 uint32_t &fl_v) {
+Status DecodeModularChannelMAANS(
+    BitReader *br, ANSSymbolReader *reader,
+    const std::vector<uint8_t> &context_map, const Tree &global_tree,
+    const weighted::Header &wp_header, pixel_type chan, size_t group_id,
+    std::unique_ptr<TreeLut<uint8_t, false, false>> &tree_lut, Image *image,
+    uint32_t &fl_run, uint32_t &fl_v, bool global_tree_is_all_gradient_noop) {
   if (reader->UsesLZ77()) {
     return detail::DecodeModularChannelMAANS</*uses_lz77=*/true>(
         br, reader, context_map, global_tree, wp_header, chan, group_id,
-        tree_lut, image, fl_run, fl_v);
+        tree_lut, image, fl_run, fl_v, global_tree_is_all_gradient_noop);
   } else {
     return detail::DecodeModularChannelMAANS</*uses_lz77=*/false>(
         br, reader, context_map, global_tree, wp_header, chan, group_id,
-        tree_lut, image, fl_run, fl_v);
+        tree_lut, image, fl_run, fl_v, global_tree_is_all_gradient_noop);
   }
 }
 
@@ -651,10 +696,30 @@ Status ModularDecode(BitReader *br, Image &image, GroupHeader &header,
     context_map = global_ctx_map;
   }
 
+  // True iff every decision node in `tree` splits on a static property
+  // (channel or group_id) and every leaf has Gradient predictor with identity
+  // transform. When this holds alongside Huff-RLE-only LZ77, every channel
+  // uses the scalar fl_run/fl_v fast track and never touches lz77_window_.
+  const bool global_tree_is_all_gradient_noop = [&] {
+    for (const auto &n : *tree) {
+      if (n.property == -1) {
+        if (n.predictor != Predictor::Gradient || n.predictor_offset != 0 ||
+            n.multiplier != 1)
+          return false;
+      } else if (n.property >= kNumStaticProperties) {
+        return false;
+      }
+    }
+    return true;
+  }();
+  const bool allocate_lz77_window =
+      !(global_tree_is_all_gradient_noop && code->IsHuffRleOnly());
+
   // Read channels
   JXL_ASSIGN_OR_RETURN(ANSSymbolReader reader,
-                       ANSSymbolReader::Create(code, br, distance_multiplier));
-  auto tree_lut = jxl::make_unique<TreeLut<uint8_t, false, false>>();
+                       ANSSymbolReader::Create(code, br, distance_multiplier,
+                                               allocate_lz77_window));
+  std::unique_ptr<TreeLut<uint8_t, false, false>> tree_lut;
   uint32_t fl_run = 0;
   uint32_t fl_v = 0;
   for (; next_channel < nb_channels; next_channel++) {
@@ -670,7 +735,8 @@ Status ModularDecode(BitReader *br, Image &image, GroupHeader &header,
     JXL_RETURN_IF_ERROR(channel.EnsureAllocated());
     JXL_RETURN_IF_ERROR(DecodeModularChannelMAANS(
         br, &reader, *context_map, *tree, header.wp_header, next_channel,
-        group_id, *tree_lut, &image, fl_run, fl_v));
+        group_id, tree_lut, &image, fl_run, fl_v,
+        global_tree_is_all_gradient_noop));
 
     // Truncated group.
     if (!br->AllReadsWithinBounds()) {
@@ -694,10 +760,17 @@ Status ModularGenericDecompress(BitReader *br, Image &image,
                                 const Tree *tree, const ANSCode *code,
                                 const std::vector<uint8_t> *ctx_map,
                                 bool allow_truncated_group) {
-  std::vector<std::pair<size_t, size_t>> req_sizes;
-  req_sizes.reserve(image.channel.size());
-  for (const auto &c : image.channel) {
-    req_sizes.emplace_back(c.w, c.h);
+  constexpr size_t kStackReqSizes = 8;
+  const size_t req_count = image.channel.size();
+  std::pair<size_t, size_t> stack_req[kStackReqSizes];
+  std::vector<std::pair<size_t, size_t>> heap_req;
+  std::pair<size_t, size_t> *req_sizes = stack_req;
+  if (req_count > kStackReqSizes) {
+    heap_req.resize(req_count);
+    req_sizes = heap_req.data();
+  }
+  for (size_t c = 0; c < req_count; c++) {
+    req_sizes[c] = {image.channel[c].w, image.channel[c].h};
   }
   GroupHeader local_header;
   if (header == nullptr) header = &local_header;
@@ -719,8 +792,8 @@ Status ModularGenericDecompress(BitReader *br, Image &image,
   // image sizes, otherwise there's a programming error with the
   // transformations.
   if (undo_transforms) {
-    JXL_ENSURE(image.channel.size() == req_sizes.size());
-    for (size_t c = 0; c < req_sizes.size(); c++) {
+    JXL_ENSURE(image.channel.size() == req_count);
+    for (size_t c = 0; c < req_count; c++) {
       JXL_ENSURE(req_sizes[c].first == image.channel[c].w);
       JXL_ENSURE(req_sizes[c].second == image.channel[c].h);
     }
