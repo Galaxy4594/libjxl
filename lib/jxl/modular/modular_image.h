@@ -43,6 +43,11 @@ class Channel {
   static StatusOr<Channel> Create(JxlMemoryManager* memory_manager, size_t iw,
                                   size_t ih, int hsh = 0, int vsh = 0);
 
+  static Channel CreateEmpty(JxlMemoryManager* memory_manager, size_t iw,
+                             size_t ih, int hsh = 0, int vsh = 0) {
+    return Channel(memory_manager, iw, ih, hsh, vsh);
+  }
+
   // Move assignment
   Channel& operator=(Channel&& other) noexcept {
     w = other.w;
@@ -51,13 +56,24 @@ class Channel {
     vshift = other.vshift;
     component = other.component;
     plane = std::move(other.plane);
+    memory_manager_ = other.memory_manager_;
     return *this;
   }
 
   // Move constructor
   Channel(Channel&& other) noexcept = default;
 
-  JxlMemoryManager* memory_manager() const { return plane.memory_manager(); };
+  JxlMemoryManager* memory_manager() const {
+    return memory_manager_ ? memory_manager_ : plane.memory_manager();
+  }
+
+  Status EnsureAllocated() {
+    if (w == 0 || h == 0) return true;
+    if (plane.xsize() >= w && plane.ysize() >= h) return true;
+    JXL_ASSIGN_OR_RETURN(plane,
+                         Plane<pixel_type>::Create(memory_manager(), w, h));
+    return true;
+  }
 
   Status shrink() {
     if (plane.xsize() == w && plane.ysize() == h) return true;
@@ -77,8 +93,18 @@ class Channel {
   }
 
  private:
-  Channel(jxl::Plane<pixel_type>&& p, size_t iw, size_t ih, int hsh, int vsh)
-      : plane(std::move(p)), w(iw), h(ih), hshift(hsh), vshift(vsh) {}
+  Channel(jxl::Plane<pixel_type>&& p, JxlMemoryManager* memory_manager,
+          size_t iw, size_t ih, int hsh, int vsh)
+      : plane(std::move(p)),
+        w(iw),
+        h(ih),
+        hshift(hsh),
+        vshift(vsh),
+        memory_manager_(memory_manager) {}
+  Channel(JxlMemoryManager* memory_manager, size_t iw, size_t ih, int hsh,
+          int vsh)
+      : w(iw), h(ih), hshift(hsh), vshift(vsh), memory_manager_(memory_manager) {}
+  JxlMemoryManager* memory_manager_ = nullptr;
 };
 
 class Transform;

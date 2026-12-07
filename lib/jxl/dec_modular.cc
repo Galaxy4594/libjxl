@@ -248,20 +248,23 @@ Status ModularFrameDecoder::DecodeGlobalInfo(BitReader* reader,
   }
 
   JXL_ASSIGN_OR_RETURN(
-      Image gi,
-      Image::Create(memory_manager, frame_dim.xsize, frame_dim.ysize,
-                    metadata.bit_depth.bits_per_sample, nb_chans + nb_extra));
+      Image gi, Image::Create(memory_manager, frame_dim.xsize, frame_dim.ysize,
+                              metadata.bit_depth.bits_per_sample, 0));
+  gi.channel.reserve(nb_chans + nb_extra);
+  for (size_t i = 0; i < nb_chans + nb_extra; i++) {
+    Channel c = Channel::CreateEmpty(memory_manager, frame_dim.xsize,
+                                     frame_dim.ysize);
+    c.component = static_cast<int>(i);
+    gi.channel.emplace_back(std::move(c));
+  }
 
   all_same_shift = true;
   if (frame_header.color_transform == ColorTransform::kYCbCr) {
     for (size_t c = 0; c < nb_chans; c++) {
       gi.channel[c].hshift = frame_header.chroma_subsampling.HShift(c);
       gi.channel[c].vshift = frame_header.chroma_subsampling.VShift(c);
-      size_t xsize_shifted =
-          DivCeil(frame_dim.xsize, 1 << gi.channel[c].hshift);
-      size_t ysize_shifted =
-          DivCeil(frame_dim.ysize, 1 << gi.channel[c].vshift);
-      JXL_RETURN_IF_ERROR(gi.channel[c].shrink(xsize_shifted, ysize_shifted));
+      gi.channel[c].w = DivCeil(frame_dim.xsize, 1 << gi.channel[c].hshift);
+      gi.channel[c].h = DivCeil(frame_dim.ysize, 1 << gi.channel[c].vshift);
       if (gi.channel[c].hshift != gi.channel[0].hshift ||
           gi.channel[c].vshift != gi.channel[0].vshift)
         all_same_shift = false;
@@ -270,9 +273,8 @@ Status ModularFrameDecoder::DecodeGlobalInfo(BitReader* reader,
 
   for (size_t ec = 0, c = nb_chans; ec < nb_extra; ec++, c++) {
     size_t ecups = frame_header.extra_channel_upsampling[ec];
-    JXL_RETURN_IF_ERROR(
-        gi.channel[c].shrink(DivCeil(frame_dim.xsize_upsampled, ecups),
-                             DivCeil(frame_dim.ysize_upsampled, ecups)));
+    gi.channel[c].w = DivCeil(frame_dim.xsize_upsampled, ecups);
+    gi.channel[c].h = DivCeil(frame_dim.ysize_upsampled, ecups);
     gi.channel[c].hshift = gi.channel[c].vshift =
         CeilLog2Nonzero(ecups) - CeilLog2Nonzero(frame_header.upsampling);
     if (gi.channel[c].hshift != gi.channel[0].hshift ||
@@ -309,6 +311,14 @@ Status ModularFrameDecoder::DecodeGlobalInfo(BitReader* reader,
       global_transform = gi.transform;
       gi.transform.clear();
       // TODO(jon): also move no-delta-palette out (trickier though)
+    }
+  }
+  // Only allocate full-image planes if MaybeDropFullImage() will keep them.
+  const bool will_drop_full_image =
+      gi.transform.empty() && !have_something && all_same_shift;
+  if (!will_drop_full_image) {
+    for (auto& ch : gi.channel) {
+      JXL_RETURN_IF_ERROR(ch.EnsureAllocated());
     }
   }
   full_image = std::move(gi);

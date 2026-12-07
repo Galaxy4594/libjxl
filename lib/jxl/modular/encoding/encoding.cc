@@ -567,7 +567,9 @@ Status ModularDecode(BitReader *br, Image &image, GroupHeader &header,
     header.transforms.clear();
     image.transform = header.transforms;
     for (auto &ch : image.channel) {
-      ZeroFillImage(&ch.plane);
+      if (ch.plane.xsize() >= ch.w && ch.plane.ysize() >= ch.h) {
+        ZeroFillImage(&ch.plane);
+      }
     }
     return JXL_NOT_ENOUGH_BYTES("Read overrun before ModularDecode");
   }
@@ -606,7 +608,10 @@ Status ModularDecode(BitReader *br, Image &image, GroupHeader &header,
   size_t next_channel = 0;
   auto scope_guard = MakeScopeGuard([&]() {
     for (size_t c = next_channel; c < image.channel.size(); c++) {
-      ZeroFillImage(&image.channel[c].plane);
+      auto &ch = image.channel[c];
+      if (ch.plane.xsize() >= ch.w && ch.plane.ysize() >= ch.h) {
+        ZeroFillImage(&ch.plane);
+      }
     }
   });
   // Do not do anything if truncated groups are not allowed.
@@ -662,6 +667,7 @@ Status ModularDecode(BitReader *br, Image &image, GroupHeader &header,
     if (!channel.w || !channel.h) {
       continue;  // skip empty channels
     }
+    JXL_RETURN_IF_ERROR(channel.EnsureAllocated());
     JXL_RETURN_IF_ERROR(DecodeModularChannelMAANS(
         br, &reader, *context_map, *tree, header.wp_header, next_channel,
         group_id, *tree_lut, &image, fl_run, fl_v));
