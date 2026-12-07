@@ -994,6 +994,106 @@ __attribute__((target("avx,avx2"))) static size_t AppendBytesWithBitOffsetAVX2(
 }
 #endif
 
+// Per-thread reusable BitWriter scratch buffers to avoid concurrent per-group
+// large malloc/free HeapLock contention and OS zero-page faults.
+struct ThreadBitWriterScratch {
+  BitWriter bw[4];
+  size_t cap_bytes[4] = {};
+
+  bool Ensure(size_t idx, size_t max_bit_size) {
+    const size_t need_bytes = max_bit_size / 8 + 64;
+    if (cap_bytes[idx] < need_bytes) {
+      bw[idx].data.reset(static_cast<uint8_t*>(malloc(need_bytes)));
+      if (!bw[idx].data) {
+        cap_bytes[idx] = 0;
+        return false;
+      }
+      cap_bytes[idx] = need_bytes;
+    }
+    bw[idx].bytes_written = 0;
+    bw[idx].bits_in_buffer = 0;
+    bw[idx].buffer = 0;
+    return true;
+  }
+};
+
+thread_local ThreadBitWriterScratch tl_bitwriter_scratch;
+
+// Bit-pack `nb_chans` encoded channel BitWriters into a single exact-sized
+// byte-aligned BitWriter on the calling worker thread (parallelizing bit
+// concatenation while channel buffers are hot in L2 cache).
+bool PackGroupChannels(const BitWriter* src, size_t nb_chans, BitWriter& dst) {
+  size_t total_bits = 0;
+  for (size_t c = 0; c < nb_chans; c++) {
+    total_bits += src[c].bytes_written * 8 + src[c].bits_in_buffer;
+  }
+  size_t total_bytes = (total_bits + 7) / 8;
+  if (!dst.Allocate(total_bytes * 8)) return false;
+  unsigned char* out = dst.data.get();
+  uint64_t bit_buffer = 0;
+  size_t bits_in_buffer = 0;
+
+  size_t (*append_fn)(const uint8_t*, size_t, size_t, unsigned char*,
+                      uint64_t&) = nullptr;
+#if FJXL_ENABLE_AVX512
+  if (HasCpuFeature(CpuFeature::kVBMI2)) {
+    append_fn = AppendBytesWithBitOffset;
+  }
+#endif
+#if FJXL_ENABLE_AVX2
+  if (!append_fn && HasCpuFeature(CpuFeature::kAVX2)) {
+    append_fn = AppendBytesWithBitOffsetAVX2;
+  }
+#endif
+
+  for (size_t c = 0; c < nb_chans; c++) {
+    const size_t nbytes = src[c].bytes_written;
+    const uint8_t* data = src[c].data.get();
+    if (nbytes > 0) {
+      if (bits_in_buffer == 0) {
+        memcpy(out, data, nbytes);
+      } else {
+        size_t i = 0;
+        if (append_fn) {
+          i += append_fn(data, nbytes, bits_in_buffer, out, bit_buffer);
+        }
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+        {
+          uint64_t bb = bit_buffer;
+          const size_t lshift = bits_in_buffer;
+          const size_t rshift = 64 - lshift;
+          for (; i + 8 < nbytes; i += 8) {
+            uint64_t chunk;
+            memcpy(&chunk, data + i, 8);
+            uint64_t v = bb | (chunk << lshift);
+            memcpy(out + i, &v, 8);
+            bb = chunk >> rshift;
+          }
+          bit_buffer = bb;
+        }
+#endif
+        for (; i < nbytes; i++) {
+          AddBits(8, data[i], out + i, bits_in_buffer, bit_buffer);
+        }
+      }
+      out += nbytes;
+    }
+    if (src[c].bits_in_buffer != 0) {
+      out += AddBits(src[c].bits_in_buffer, src[c].buffer, out, bits_in_buffer,
+                     bit_buffer);
+    }
+  }
+  if (bits_in_buffer != 0) {
+    out += AddBits(8 - bits_in_buffer, 0, out, bits_in_buffer, bit_buffer);
+  }
+  assert(static_cast<size_t>(out - dst.data.get()) == total_bytes);
+  dst.bytes_written = total_bytes;
+  dst.bits_in_buffer = 0;
+  dst.buffer = 0;
+  return true;
+}
+
 size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
                                   unsigned char* output, size_t output_size) {
   assert(output_size >= 32);
@@ -1027,37 +1127,39 @@ size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
                  : frame->group_data[(cur - 1) / nbc][(cur - 1) % nbc];
     size_t full_byte_count =
         std::min(output_size - 9, writer.bytes_written - bw_pos);
-    if (frame->bits_in_buffer == 0) {
-      memcpy(output, writer.data.get() + bw_pos, full_byte_count);
-    } else {
-      size_t i = 0;
-      if (append_bytes_with_bit_offset) {
-        i += append_bytes_with_bit_offset(
-            writer.data.get() + bw_pos, full_byte_count, frame->bits_in_buffer,
-            output, frame->bit_buffer);
-      }
+    if (full_byte_count > 0) {
+      if (frame->bits_in_buffer == 0) {
+        memcpy(output, writer.data.get() + bw_pos, full_byte_count);
+      } else {
+        size_t i = 0;
+        if (append_bytes_with_bit_offset) {
+          i += append_bytes_with_bit_offset(
+              writer.data.get() + bw_pos, full_byte_count,
+              frame->bits_in_buffer, output, frame->bit_buffer);
+        }
 #if defined(_WIN32) || \
     (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
-      // Copy 8 bytes at a time until we reach the border.
-      {
-        const uint8_t* __restrict src = writer.data.get() + bw_pos;
-        unsigned char* __restrict dst = output;
-        uint64_t bitbuf = frame->bit_buffer;
-        const size_t lshift = frame->bits_in_buffer;
-        const size_t rshift = 64 - lshift;
-        for (; i + 8 < full_byte_count; i += 8) {
-          uint64_t chunk;
-          memcpy(&chunk, src + i, 8);
-          uint64_t out = bitbuf | (chunk << lshift);
-          memcpy(dst + i, &out, 8);
-          bitbuf = chunk >> rshift;
+        // Copy 8 bytes at a time until we reach the border.
+        {
+          const uint8_t* __restrict src = writer.data.get() + bw_pos;
+          unsigned char* __restrict dst = output;
+          uint64_t bitbuf = frame->bit_buffer;
+          const size_t lshift = frame->bits_in_buffer;
+          const size_t rshift = 64 - lshift;
+          for (; i + 8 < full_byte_count; i += 8) {
+            uint64_t chunk;
+            memcpy(&chunk, src + i, 8);
+            uint64_t out = bitbuf | (chunk << lshift);
+            memcpy(dst + i, &out, 8);
+            bitbuf = chunk >> rshift;
+          }
+          frame->bit_buffer = bitbuf;
         }
-        frame->bit_buffer = bitbuf;
-      }
 #endif
-      for (; i < full_byte_count; i++) {
-        AddBits(8, writer.data.get()[bw_pos + i], output + i,
-                frame->bits_in_buffer, frame->bit_buffer);
+        for (; i < full_byte_count; i++) {
+          AddBits(8, writer.data.get()[bw_pos + i], output + i,
+                  frame->bits_in_buffer, frame->bit_buffer);
+        }
       }
     }
     output += full_byte_count;
@@ -3760,32 +3862,48 @@ bool WriteACSection(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
                     BitDepth bitdepth, size_t nb_chans, bool big_endian,
                     const PrefixCode code[4],
                     std::array<BitWriter, 4>& output) {
-  for (size_t i = 0; i < nb_chans; i++) {
-    if (is_single_group && i == 0) continue;
-    if (!output[i].Allocate(xs * ys * bitdepth.MaxEncodedBitsPerSample() + 4)) {
-      return false;
+  BitWriter* target_writers = nullptr;
+  if (is_single_group) {
+    for (size_t i = 0; i < nb_chans; i++) {
+      if (i == 0) continue;
+      if (!output[i].Allocate(xs * ys * bitdepth.MaxEncodedBitsPerSample() +
+                              4)) {
+        return false;
+      }
     }
-  }
-  if (!is_single_group) {
+    target_writers = output.data();
+  } else {
+    const size_t max_bits = xs * ys * bitdepth.MaxEncodedBitsPerSample() + 4;
+    for (size_t i = 0; i < nb_chans; i++) {
+      if (!tl_bitwriter_scratch.Ensure(i, max_bits)) {
+        return false;
+      }
+    }
+    target_writers = tl_bitwriter_scratch.bw;
     // Group header for modular image.
     // When the image is single-group, the global modular image is the one
     // that contains the pixel data, and there is no group header.
-    output[0].Write(1, 1);     // Global tree
-    output[0].Write(1, 1);     // All default wp
-    output[0].Write(2, 0b00);  // 0 transforms
+    target_writers[0].Write(1, 1);     // Global tree
+    target_writers[0].Write(1, 1);     // All default wp
+    target_writers[0].Write(2, 0b00);  // 0 transforms
   }
 
   ChunkEncoder<BitDepth> encoders[4];
   ChannelRowProcessor<ChunkEncoder<BitDepth>, BitDepth> row_encoders[4];
   for (size_t c = 0; c < nb_chans; c++) {
     row_encoders[c].t = &encoders[c];
-    encoders[c].output = &output[c];
+    encoders[c].output = &target_writers[c];
     encoders[c].code = &code[c];
     encoders[c].PrepareForSimd();
   }
   ProcessImageArea<ChannelRowProcessor<ChunkEncoder<BitDepth>, BitDepth>>(
       rgba, x0, y0, xs, 0, ys, row_stride, bitdepth, nb_chans, big_endian,
       row_encoders);
+  if (!is_single_group) {
+    if (!PackGroupChannels(target_writers, nb_chans, output[0])) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -3859,26 +3977,38 @@ bool WriteACSectionPalette(const unsigned char* rgba, size_t x0, size_t y0,
                            bool is_single_group, const PrefixCode code[4],
                            const int16_t* lookup, size_t nb_chans,
                            BitWriter& output) {
+  BitWriter* target = &output;
   if (!is_single_group) {
-    if (!output.Allocate(16 * xs * ys + 4)) return false;
+    if (!tl_bitwriter_scratch.Ensure(0, 16 * xs * ys + 4)) return false;
+    target = &tl_bitwriter_scratch.bw[0];
     // Group header for modular image.
     // When the image is single-group, the global modular image is the one
     // that contains the pixel data, and there is no group header.
-    output.Write(1, 1);     // Global tree
-    output.Write(1, 1);     // All default wp
-    output.Write(2, 0b00);  // 0 transforms
+    target->Write(1, 1);     // Global tree
+    target->Write(1, 1);     // All default wp
+    target->Write(2, 0b00);  // 0 transforms
   }
 
   ChunkEncoder<UpTo8Bits> encoder;
   ChannelRowProcessor<ChunkEncoder<UpTo8Bits>, UpTo8Bits> row_encoder;
 
   row_encoder.t = &encoder;
-  encoder.output = &output;
+  encoder.output = target;
   encoder.code = &code[is_single_group ? 1 : 0];
   encoder.PrepareForSimd();
   ProcessImageAreaPalette<
       ChannelRowProcessor<ChunkEncoder<UpTo8Bits>, UpTo8Bits>>(
       rgba, x0, y0, xs, 0, ys, row_stride, lookup, nb_chans, &row_encoder);
+  if (!is_single_group) {
+    target->ZeroPadToByte();
+    if (!output.Allocate(target->bytes_written * 8)) return false;
+    if (target->bytes_written > 0) {
+      memcpy(output.data.get(), target->data.get(), target->bytes_written);
+    }
+    output.bytes_written = target->bytes_written;
+    output.bits_in_buffer = 0;
+    output.buffer = 0;
+  }
   return true;
 }
 
@@ -4042,7 +4172,9 @@ template <typename BitDepth>
 JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
                                      size_t width, size_t height,
                                      BitDepth bitdepth, size_t nb_chans,
-                                     bool big_endian, int effort, int oneshot) {
+                                     bool big_endian, int effort, int oneshot,
+                                     void* runner_opaque,
+                                     FJxlParallelRunner runner) {
   assert(width != 0);
   assert(height != 0);
 
@@ -4151,7 +4283,9 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
 
   bool onegroup = num_groups_x == 1 && num_groups_y == 1;
 
-  auto sample_rows = [&](size_t xg, size_t yg, size_t num_rows) {
+  auto sample_rows_into = [&](size_t xg, size_t yg, size_t num_rows,
+                              uint64_t dst_raw[4][kNumRawSymbols],
+                              uint64_t dst_lz77[4][kNumLZ77]) {
     size_t y0 = yg * 256;
     size_t x0 = xg * 256;
     size_t ys = std::min<size_t>(height - y0, 256);
@@ -4170,8 +4304,8 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     int y_count =
         std::max<int>(0, std::min<int>(num_rows, ys - y_begin_group - 1));
     int x_max = xs / kChunkSize * kChunkSize;
-    CollectSamples(rgba, 0, y_begin_group, x_max, stride, y_count, raw_counts,
-                   lz77_counts, onegroup, !collided, bitdepth, nb_chans,
+    CollectSamples(rgba, 0, y_begin_group, x_max, stride, y_count, dst_raw,
+                   dst_lz77, onegroup, !collided, bitdepth, nb_chans,
                    big_endian, lookup.data());
     input.release_buffer(input.opaque, buffer);
     return true;
@@ -4181,21 +4315,66 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   // the point where the number of processed rows is large enough that loading
   // the entire image is cost-effective.
   if (oneshot || effort >= 64) {
-    for (size_t g = 0; g < num_groups_y * num_groups_x; g++) {
-      size_t xg = g % num_groups_x;
-      size_t yg = g / num_groups_x;
-      size_t y0 = yg * 256;
-      size_t ys = std::min<size_t>(height - y0, 256);
-      size_t num_rows = 2 * effort * ys / 256;
-      if (!sample_rows(xg, yg, num_rows)) {
-        return nullptr;
+    const size_t total_groups = num_groups_y * num_groups_x;
+    if (runner != nullptr && total_groups >= 64) {
+      struct alignas(64) SampleChunkCounts {
+        uint64_t raw[4][kNumRawSymbols] = {};
+        uint64_t lz77[4][kNumLZ77] = {};
+      };
+      const size_t num_chunks = std::min<size_t>(total_groups / 8, 16);
+      std::vector<SampleChunkCounts> chunk_counts(num_chunks);
+      std::atomic<uint32_t> has_error{0};
+      auto run_chunk = [&](size_t chunk_idx) {
+        const size_t g_begin = (total_groups * chunk_idx) / num_chunks;
+        const size_t g_end = (total_groups * (chunk_idx + 1)) / num_chunks;
+        auto& cc = chunk_counts[chunk_idx];
+        for (size_t g = g_begin; g < g_end; g++) {
+          size_t xg = g % num_groups_x;
+          size_t yg = g / num_groups_x;
+          size_t y0 = yg * 256;
+          size_t ys = std::min<size_t>(height - y0, 256);
+          size_t num_rows = 2 * effort * ys / 256;
+          if (!sample_rows_into(xg, yg, num_rows, cc.raw, cc.lz77)) {
+            has_error.store(1, std::memory_order_relaxed);
+            return;
+          }
+        }
+      };
+      runner(
+          runner_opaque, &run_chunk,
+          +[](void* r, size_t i) {
+            (*reinterpret_cast<decltype(&run_chunk)>(r))(i);
+          },
+          num_chunks);
+      if (has_error.load(std::memory_order_relaxed)) return nullptr;
+      for (const auto& cc : chunk_counts) {
+        for (size_t c = 0; c < 4; c++) {
+          for (size_t i = 0; i < kNumRawSymbols; i++) {
+            raw_counts[c][i] += cc.raw[c][i];
+          }
+          for (size_t i = 0; i < kNumLZ77; i++) {
+            lz77_counts[c][i] += cc.lz77[c][i];
+          }
+        }
+      }
+    } else {
+      for (size_t g = 0; g < total_groups; g++) {
+        size_t xg = g % num_groups_x;
+        size_t yg = g / num_groups_x;
+        size_t y0 = yg * 256;
+        size_t ys = std::min<size_t>(height - y0, 256);
+        size_t num_rows = 2 * effort * ys / 256;
+        if (!sample_rows_into(xg, yg, num_rows, raw_counts, lz77_counts)) {
+          return nullptr;
+        }
       }
     }
   } else {
     // sample the middle (effort * 2 * num_groups) rows of the center group
     // (possibly all of them).
-    if (!sample_rows((num_groups_x - 1) / 2, (num_groups_y - 1) / 2,
-                     2 * effort * num_groups_x * num_groups_y)) {
+    if (!sample_rows_into((num_groups_x - 1) / 2, (num_groups_y - 1) / 2,
+                          2 * effort * num_groups_x * num_groups_y, raw_counts,
+                          lz77_counts)) {
       return nullptr;
     }
   }
@@ -4312,7 +4491,7 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
   // The maximum number of groups that we process concurrently here.
   // TODO(szabadka) Use the number of threads or some outside parameter for the
   // maximum memory usage instead.
-  constexpr size_t kMaxLocalGroups = 16;
+  constexpr size_t kMaxLocalGroups = 64;
   bool onegroup = frame_state->group_sizes.size() == 1;
   bool streaming = !onegroup && output_processor;
   size_t total_groups = frame_state->num_groups_x * frame_state->num_groups_y;
@@ -4432,24 +4611,24 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
 JxlFastLosslessFrameState* JxlFastLosslessPrepareImpl(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
     size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
-    int oneshot) {
+    int oneshot, void* runner_opaque, FJxlParallelRunner runner) {
   assert(bitdepth > 0);
   assert(nb_chans <= 4);
   assert(nb_chans != 0);
   if (bitdepth <= 8) {
     return LLPrepare(input, width, height, UpTo8Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, effort, oneshot, runner_opaque, runner);
   }
   if (bitdepth <= 13) {
     return LLPrepare(input, width, height, From9To13Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, effort, oneshot, runner_opaque, runner);
   }
   if (bitdepth == 14) {
     return LLPrepare(input, width, height, Exactly14Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, effort, oneshot, runner_opaque, runner);
   }
   return LLPrepare(input, width, height, MoreThan14Bits(bitdepth), nb_chans,
-                   big_endian, effort, oneshot);
+                   big_endian, effort, oneshot, runner_opaque, runner);
 }
 
 jxl::Status JxlFastLosslessProcessFrameImpl(
@@ -4622,29 +4801,41 @@ size_t JxlFastLosslessEncode(const unsigned char* rgba, size_t width,
 }
 #endif
 
-JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
+JxlFastLosslessFrameState* JxlFastLosslessPrepareFrameParallel(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
-    size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
-    int oneshot) {
+    size_t nb_chans, size_t bitdepth, bool big_endian, int effort, int oneshot,
+    void* runner_opaque, FJxlParallelRunner runner) {
 #if FJXL_ENABLE_AVX512
   if (HasCpuFeature(CpuFeature::kAVX512CD) &&
       HasCpuFeature(CpuFeature::kVBMI) &&
       HasCpuFeature(CpuFeature::kAVX512BW) &&
       HasCpuFeature(CpuFeature::kAVX512F) &&
       HasCpuFeature(CpuFeature::kAVX512VL)) {
-    return AVX512::JxlFastLosslessPrepareImpl(
-        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+    return AVX512::JxlFastLosslessPrepareImpl(input, width, height, nb_chans,
+                                              bitdepth, big_endian, effort,
+                                              oneshot, runner_opaque, runner);
   }
 #endif
 #if FJXL_ENABLE_AVX2
   if (HasCpuFeature(CpuFeature::kAVX2)) {
-    return AVX2::JxlFastLosslessPrepareImpl(
-        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+    return AVX2::JxlFastLosslessPrepareImpl(input, width, height, nb_chans,
+                                            bitdepth, big_endian, effort,
+                                            oneshot, runner_opaque, runner);
   }
 #endif
 
   return default_implementation::JxlFastLosslessPrepareImpl(
-      input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+      input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot,
+      runner_opaque, runner);
+}
+
+JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
+    JxlChunkedFrameInputSource input, size_t width, size_t height,
+    size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
+    int oneshot) {
+  return JxlFastLosslessPrepareFrameParallel(input, width, height, nb_chans,
+                                             bitdepth, big_endian, effort,
+                                             oneshot, nullptr, nullptr);
 }
 
 bool JxlFastLosslessProcessFrame(

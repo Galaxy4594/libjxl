@@ -2703,10 +2703,13 @@ JxlEncoderStatus JxlEncoderAddImageFrameInternal(
 
     RunnerTicket ticket{frame_settings->enc->thread_pool.get()};
     JXL_BOOL oneshot = TO_JXL_BOOL(!frame_data.StreamingInput());
-    auto* frame_state = JxlFastLosslessPrepareFrame(
+    const bool use_parallel_prepare =
+        frame_settings->enc->thread_pool != nullptr;
+    auto* frame_state = JxlFastLosslessPrepareFrameParallel(
         frame_data.GetInputSource(), xsize, ysize, num_channels,
         frame_settings->enc->metadata.m.bit_depth.bits_per_sample, big_endian,
-        /*effort=*/2, oneshot);
+        /*effort=*/2, oneshot, use_parallel_prepare ? &ticket : nullptr,
+        use_parallel_prepare ? &FastLosslessRunnerAdapter : nullptr);
     if (!frame_state) {
       return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_GENERIC,
                            "Internal: JxlFastLosslessPrepareFrame failed");

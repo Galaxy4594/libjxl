@@ -67,6 +67,11 @@ JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
     size_t nb_chans, size_t bitdepth, bool big_endian, int effort, int oneshot);
 
+JxlFastLosslessFrameState* JxlFastLosslessPrepareFrameParallel(
+    JxlChunkedFrameInputSource input, size_t width, size_t height,
+    size_t nb_chans, size_t bitdepth, bool big_endian, int effort, int oneshot,
+    void* runner_opaque, FJxlParallelRunner runner);
+
 #if !FJXL_STANDALONE
 class JxlEncoderOutputProcessorWrapper;
 #endif
