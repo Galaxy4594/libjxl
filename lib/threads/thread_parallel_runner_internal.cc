@@ -29,9 +29,9 @@ JxlParallelRetCode ThreadParallelRunner::Runner(
   int ret = init(jpegxl_opaque, std::max<size_t>(self->num_worker_threads_, 1));
   if (ret != JXL_PARALLEL_RET_SUCCESS) return ret;
 
-  // Use a sequential run when num_worker_threads_ is zero since we have no
-  // worker threads.
-  if (self->num_worker_threads_ == 0) {
+  // Use a sequential run when num_worker_threads_ is zero or there is only a
+  // single task, avoiding unnecessary mutex/CV wakeup and barrier contention.
+  if (self->num_worker_threads_ == 0 || end_range - start_range == 1) {
     const size_t thread = 0;
     for (uint32_t task = start_range; task < end_range; ++task) {
       func(jpegxl_opaque, task, thread);
