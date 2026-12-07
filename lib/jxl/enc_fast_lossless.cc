@@ -223,6 +223,11 @@ FJXL_INLINE uint32_t CtzNonZero(uint64_t v) {
   _BitScanForward(&index, v);
   return index;
 }
+FJXL_INLINE uint32_t ClzNonZero(uint32_t v) {
+  unsigned long index;
+  _BitScanReverse(&index, v);
+  return 31 - index;
+}
 #else
 #define FJXL_INLINE inline __attribute__((always_inline))
 FJXL_INLINE uint32_t FloorLog2(uint32_t v) {
@@ -230,6 +235,9 @@ FJXL_INLINE uint32_t FloorLog2(uint32_t v) {
 }
 FJXL_UNUSED FJXL_INLINE uint32_t CtzNonZero(uint64_t v) {
   return __builtin_ctzll(v);
+}
+FJXL_UNUSED FJXL_INLINE uint32_t ClzNonZero(uint32_t v) {
+  return __builtin_clz(v);
 }
 #endif
 
@@ -413,6 +421,10 @@ struct PrefixCode {
 
   uint64_t lz77_cache_bits[kLZ77CacheSize] = {};
   uint8_t lz77_cache_nbits[kLZ77CacheSize] = {};
+
+  // Precomputed repeated raw-0 tokens for short zero runs [0..kLZ77MinLength].
+  uint64_t zero_run_bits[kLZ77MinLength + 1] = {};
+  uint8_t zero_run_nbits[kLZ77MinLength + 1] = {};
 
   size_t numraw = 0;
 
@@ -635,14 +647,40 @@ struct PrefixCode {
     ComputeCanonicalCode(raw_nbits, raw_bits, numraw, lz77_nbits, lz77_bits,
                          kNumLZ77);
 
-    // Prepare lz77 cache
+    // Precompute short zero-run table (1..kLZ77MinLength raw 0 tokens).
+    zero_run_nbits[0] = 0;
+    zero_run_bits[0] = 0;
+    for (size_t k = 1; k <= kLZ77MinLength; k++) {
+      zero_run_nbits[k] = zero_run_nbits[k - 1] + raw_nbits[0];
+      zero_run_bits[k] = zero_run_bits[k - 1] |
+                         (uint64_t{raw_bits[0]} << zero_run_nbits[k - 1]);
+    }
+
+    // Prepare lz77 cache; if raw zero tokens are strictly cheaper than RLE
+    // (and fit in a single <=56-bit Write), emit raw zero tokens instead.
     for (size_t count = 0; count < kLZ77CacheSize; count++) {
       unsigned token, nbits, bits;
       EncodeHybridUintLZ77(count, &token, &nbits, &bits);
-      lz77_cache_nbits[count] = lz77_nbits[token] + nbits + raw_nbits[0];
-      lz77_cache_bits[count] =
-          (((bits << lz77_nbits[token]) | lz77_bits[token]) << raw_nbits[0]) |
+      uint8_t rle_nbits = lz77_nbits[token] + nbits + raw_nbits[0];
+      uint64_t rle_bits =
+          (((uint64_t{bits} << lz77_nbits[token]) | lz77_bits[token])
+           << raw_nbits[0]) |
           raw_bits[0];
+      size_t run_len = count + kLZ77MinLength + 1;
+      size_t raw_total_nbits = run_len * raw_nbits[0];
+      if (raw_total_nbits < rle_nbits && raw_total_nbits <= 56) {
+        uint64_t raw_packed = 0;
+        uint8_t pos = 0;
+        for (size_t k = 0; k < run_len; k++) {
+          raw_packed |= uint64_t{raw_bits[0]} << pos;
+          pos += raw_nbits[0];
+        }
+        lz77_cache_nbits[count] = static_cast<uint8_t>(raw_total_nbits);
+        lz77_cache_bits[count] = raw_packed;
+      } else {
+        lz77_cache_nbits[count] = rle_nbits;
+        lz77_cache_bits[count] = rle_bits;
+      }
     }
   }
 
@@ -1215,8 +1253,15 @@ struct SIMDVec32;
 struct Mask32 {
   __mmask16 mask;
   SIMDVec32 IfThenElse(const SIMDVec32& if_true, const SIMDVec32& if_false);
-  size_t CountPrefix() const {
-    return CtzNonZero(~uint64_t{_cvtmask16_u32(mask)});
+  FJXL_INLINE void CountPrefixAndSuffix(size_t& prefix, size_t& suffix) const {
+    uint32_t inv = (~_cvtmask16_u32(mask)) & 0xFFFFu;
+    if (inv == 0) {
+      prefix = 16;
+      suffix = 16;
+      return;
+    }
+    prefix = CtzNonZero(inv);
+    suffix = ClzNonZero(inv) - 16;
   }
 };
 
@@ -1280,8 +1325,15 @@ struct Mask16 {
   Mask16 And(const Mask16& oth) const {
     return Mask16{_kand_mask32(mask, oth.mask)};
   }
-  size_t CountPrefix() const {
-    return CtzNonZero(~uint64_t{_cvtmask32_u32(mask)});
+  FJXL_INLINE void CountPrefixAndSuffix(size_t& prefix, size_t& suffix) const {
+    uint32_t inv = ~_cvtmask32_u32(mask);
+    if (inv == 0) {
+      prefix = 32;
+      suffix = 32;
+      return;
+    }
+    prefix = CtzNonZero(inv);
+    suffix = ClzNonZero(inv);
   }
 };
 
@@ -1672,9 +1724,17 @@ struct SIMDVec32;
 struct Mask32 {
   __m256i mask;
   SIMDVec32 IfThenElse(const SIMDVec32& if_true, const SIMDVec32& if_false);
-  size_t CountPrefix() const {
-    return CtzNonZero(~static_cast<uint64_t>(
-        static_cast<uint8_t>(_mm256_movemask_ps(_mm256_castsi256_ps(mask)))));
+  FJXL_INLINE void CountPrefixAndSuffix(size_t& prefix, size_t& suffix) const {
+    uint32_t m =
+        static_cast<uint8_t>(_mm256_movemask_ps(_mm256_castsi256_ps(mask)));
+    uint32_t inv = (~m) & 0xFFu;
+    if (inv == 0) {
+      prefix = 8;
+      suffix = 8;
+      return;
+    }
+    prefix = CtzNonZero(inv);
+    suffix = ClzNonZero(inv) - 24;
   }
 };
 
@@ -1740,10 +1800,15 @@ struct Mask16 {
   Mask16 And(const Mask16& oth) const {
     return Mask16{_mm256_and_si256(mask, oth.mask)};
   }
-  size_t CountPrefix() const {
-    return CtzNonZero(~static_cast<uint64_t>(
-               static_cast<uint32_t>(_mm256_movemask_epi8(mask)))) /
-           2;
+  FJXL_INLINE void CountPrefixAndSuffix(size_t& prefix, size_t& suffix) const {
+    uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(mask));
+    prefix = CtzNonZero(~static_cast<uint64_t>(m)) >> 1;
+    uint32_t inv = ~m;
+    if ((inv & 0xFF000000u) != 0) {
+      suffix = 0;
+    } else {
+      suffix = inv == 0 ? 16 : (ClzNonZero(inv) >> 1);
+    }
   }
 };
 
@@ -2218,11 +2283,13 @@ struct Mask32 {
   Mask32 And(const Mask32& oth) const {
     return Mask32{vandq_u32(mask, oth.mask)};
   }
-  size_t CountPrefix() const {
+  FJXL_INLINE void CountPrefixAndSuffix(size_t& prefix, size_t& suffix) const {
     uint32_t val_unset[4] = {0, 1, 2, 3};
+    uint32_t val_unset_rev[4] = {3, 2, 1, 0};
     uint32_t val_set[4] = {4, 4, 4, 4};
-    uint32x4_t val = vbslq_u32(mask, vld1q_u32(val_set), vld1q_u32(val_unset));
-    return vminvq_u32(val);
+    uint32x4_t vset = vld1q_u32(val_set);
+    prefix = vminvq_u32(vbslq_u32(mask, vset, vld1q_u32(val_unset)));
+    suffix = vminvq_u32(vbslq_u32(mask, vset, vld1q_u32(val_unset_rev)));
   }
 };
 
@@ -2286,11 +2353,13 @@ struct Mask16 {
   Mask16 And(const Mask16& oth) const {
     return Mask16{vandq_u16(mask, oth.mask)};
   }
-  size_t CountPrefix() const {
+  FJXL_INLINE void CountPrefixAndSuffix(size_t& prefix, size_t& suffix) const {
     uint16_t val_unset[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint16_t val_unset_rev[8] = {7, 6, 5, 4, 3, 2, 1, 0};
     uint16_t val_set[8] = {8, 8, 8, 8, 8, 8, 8, 8};
-    uint16x8_t val = vbslq_u16(mask, vld1q_u16(val_set), vld1q_u16(val_unset));
-    return vminvq_u16(val);
+    uint16x8_t vset = vld1q_u16(val_set);
+    prefix = vminvq_u16(vbslq_u16(mask, vset, vld1q_u16(val_unset)));
+    suffix = vminvq_u16(vbslq_u16(mask, vset, vld1q_u16(val_unset_rev)));
   }
 };
 
@@ -2893,11 +2962,12 @@ using simd_t = typename detail::SIMDType<T>::type;
 // This function will process exactly one vector worth of pixels.
 
 template <typename T, bool can_use_minmax>
-FJXL_INLINE size_t PredictPixels(const signed_t<T>* pixels,
-                                 const signed_t<T>* pixels_left,
-                                 const signed_t<T>* pixels_top,
-                                 const signed_t<T>* pixels_topleft,
-                                 unsigned_t<T>* residuals) {
+FJXL_INLINE void PredictPixels(const signed_t<T>* pixels,
+                               const signed_t<T>* pixels_left,
+                               const signed_t<T>* pixels_top,
+                               const signed_t<T>* pixels_topleft,
+                               unsigned_t<T>* residuals, size_t& prefix,
+                               size_t& suffix) {
   T px = T::Load((unsigned_t<T>*)pixels);
   T left = T::Load((unsigned_t<T>*)pixels_left);
   T top = T::Load((unsigned_t<T>*)pixels_top);
@@ -2923,7 +2993,7 @@ FJXL_INLINE size_t PredictPixels(const signed_t<T>* pixels,
   res = res.Add(res).Xor(
       res.template SignedShiftRight<sizeof(signed_t<T>) * 8 - 1>());
   res.Store(residuals);
-  return res.Eq(T::Val(0)).CountPrefix();
+  res.Eq(T::Val(0)).CountPrefixAndSuffix(prefix, suffix);
 }
 
 #endif
@@ -3374,6 +3444,10 @@ struct ChunkEncoder {
   FJXL_INLINE static void EncodeRle(size_t count, const PrefixCode& code,
                                     BitWriter& output) {
     if (count == 0) return;
+    if (count <= kLZ77MinLength) {
+      output.Write(code.zero_run_nbits[count], code.zero_run_bits[count]);
+      return;
+    }
     count -= kLZ77MinLength + 1;
     if (count < kLZ77CacheSize) {
       output.Write(code.lz77_cache_nbits[count], code.lz77_cache_bits[count]);
@@ -3419,6 +3493,10 @@ template <typename BitDepth>
 struct ChunkSampleCollector {
   FJXL_INLINE void Rle(size_t count, uint64_t* lz77_counts_) {
     if (count == 0) return;
+    if (count <= kLZ77MinLength) {
+      raw_counts[0] += count;
+      return;
+    }
     raw_counts[0] += 1;
     count -= kLZ77MinLength + 1;
     unsigned token, nbits, bits;
@@ -3464,16 +3542,19 @@ struct ChannelRowProcessor {
                                 const pixel_t* row_topleft, size_t n) {
     alignas(64) upixel_t residuals[kChunkSize] = {};
     size_t prefix_size = 0;
+    size_t suffix_size = 0;
     size_t required_prefix_size = 0;
 #ifdef FJXL_GENERIC_SIMD
     constexpr size_t kNum =
         sizeof(pixel_t) == 2 ? SIMDVec16::kLanes : SIMDVec32::kLanes;
     for (size_t ix = 0; ix < kChunkSize; ix += kNum) {
-      size_t c = PredictPixels<simd_t<pixel_t>, BitDepth::kCanUseMinMaxPred>(
+      size_t c, s;
+      PredictPixels<simd_t<pixel_t>, BitDepth::kCanUseMinMaxPred>(
           row + ix, row_left + ix, row_top + ix, row_topleft + ix,
-          residuals + ix);
+          residuals + ix, c, s);
       prefix_size =
           prefix_size == required_prefix_size ? prefix_size + c : prefix_size;
+      suffix_size = (s == kNum) ? (suffix_size + kNum) : s;
       required_prefix_size += kNum;
     }
 #else
@@ -3492,25 +3573,37 @@ struct ChannelRowProcessor {
       pixel_t s = ac ^ bc;
       pixel_t pred = s < 0 ? grad : clamp;
       residuals[ix] = PackSigned(px - pred);
-      prefix_size = prefix_size == required_prefix_size
-                        ? prefix_size + (residuals[ix] == 0)
-                        : prefix_size;
+      const bool is_zero = (residuals[ix] == 0);
+      prefix_size =
+          prefix_size == required_prefix_size ? prefix_size + is_zero
+                                              : prefix_size;
+      suffix_size = is_zero ? suffix_size + 1 : 0;
       required_prefix_size += 1;
     }
 #endif
     const size_t cur_n = full_n ? kChunkSize : n;
     prefix_size = full_n ? prefix_size : std::min(cur_n, prefix_size);
-    if (prefix_size == cur_n && (run > 0 || prefix_size > kLZ77MinLength)) {
-      // Run continues, nothing to do.
-      run += prefix_size;
-    } else if (prefix_size + run > kLZ77MinLength) {
-      // Run is broken. Encode the run and encode the individual vector.
-      t->template Chunk<false>(run + prefix_size, residuals, prefix_size,
-                               cur_n);
-      run = 0;
+    constexpr size_t kMinSuffix = 4;
+    if (full_n && run == 0 && prefix_size <= kLZ77MinLength &&
+        suffix_size < kMinSuffix) {
+      t->template Chunk<true>(0, residuals, 0, kChunkSize);
+    } else if (prefix_size == cur_n && (run > 0 || prefix_size >= kMinSuffix)) {
+      // Entire chunk is zero: extend the pending run.
+      run += cur_n;
     } else {
-      // There was no run to begin with.
-      t->template Chunk<full_n>(0, residuals, 0, cur_n);
+      const size_t suf =
+          (full_n && suffix_size >= kMinSuffix) ? suffix_size : 0;
+      const size_t end = cur_n - suf;
+      if (run + prefix_size > kLZ77MinLength) {
+        t->template Chunk<false>(run + prefix_size, residuals, prefix_size,
+                                 end);
+        run = suf;
+      } else if (run > 0 || suf > 0) {
+        t->template Chunk<false>(run, residuals, 0, end);
+        run = suf;
+      } else {
+        t->template Chunk<full_n>(0, residuals, 0, cur_n);
+      }
     }
   }
 
