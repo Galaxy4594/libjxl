@@ -115,6 +115,11 @@ struct PassesDecoderState {
   // Whether to use int16 float-XYB-to-uint8-srgb conversion.
   bool fast_xyb_srgb8_conversion;
 
+  // True when a modular integer frame can write directly from int32 channels
+  // into main_output.buffer, bypassing float conversion, dithering, and the
+  // render pipeline.
+  bool direct_modular_int_output = false;
+
   // If true, the RGBA output will be unpremultiplied before writing to the
   // output.
   bool unpremul_alpha;

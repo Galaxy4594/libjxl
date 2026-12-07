@@ -103,7 +103,29 @@ class ModularFrameDecoder {
                      const ModularStreamId& stream, bool zerofill,
                      PassesDecoderState* dec_state,
                      RenderPipelineInput* render_pipeline_input,
-                     bool allow_truncated, bool* should_run_pipeline = nullptr);
+                     bool allow_truncated, bool* should_run_pipeline = nullptr,
+                     size_t thread_id = 0,
+                     bool* did_direct_output = nullptr);
+
+  void PrepareForThreads(size_t num_threads) {
+    if (group_scratch_.size() < num_threads) {
+      group_scratch_.resize(num_threads);
+    }
+  }
+
+  bool CanDirectGroupOutput(const FrameHeader& frame_header,
+                            const PassesDecoderState* dec_state) const;
+  bool HasDCChannels() const {
+    for (size_t c = full_image.nb_meta_channels; c < full_image.channel.size();
+         c++) {
+      const Channel& fc = full_image.channel[c];
+      if ((fc.w > frame_dim.group_dim || fc.h > frame_dim.group_dim) &&
+          std::min(fc.hshift, fc.vshift) >= 3) {
+        return true;
+      }
+    }
+    return false;
+  }
   // Decodes a VarDCT DC group (`group_id`) from the given `reader`.
   Status DecodeVarDCTDC(const FrameHeader& frame_header, size_t group_id,
                         BitReader* reader, PassesDecoderState* dec_state);
@@ -125,17 +147,6 @@ class ModularFrameDecoder {
                           PassesDecoderState* dec_state, jxl::ThreadPool* pool,
                           bool inplace);
   bool have_dc() const { return have_something; }
-  bool HasDCChannels() const {
-    for (size_t c = full_image.nb_meta_channels; c < full_image.channel.size();
-         c++) {
-      const Channel& fc = full_image.channel[c];
-      if ((fc.w > frame_dim.group_dim || fc.h > frame_dim.group_dim) &&
-          std::min(fc.hshift, fc.vshift) >= 3) {
-        return true;
-      }
-    }
-    return false;
-  }
   void MaybeDropFullImage();
   bool UsesFullImage() const { return use_full_image; }
   JxlMemoryManager* memory_manager() const { return memory_manager_; }
@@ -149,6 +160,12 @@ class ModularFrameDecoder {
   JxlMemoryManager* memory_manager_;
   Image full_image;
   std::vector<Transform> global_transform;
+  Plane<pixel_type> global_palette_;
+  uint32_t global_palette_num_c_ = 0;
+  struct alignas(64) ThreadScratch {
+    std::vector<Plane<pixel_type>> planes;
+  };
+  std::vector<ThreadScratch> group_scratch_;
   FrameDimensions frame_dim;
   bool do_color;
   bool have_something;

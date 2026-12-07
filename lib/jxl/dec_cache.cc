@@ -377,6 +377,59 @@ Status PassesDecoderState::PreparePipeline(const FrameHeader& frame_header,
     }
     (void)linear;
 
+    direct_modular_int_output = false;
+    if (builder.NumStages() == 0 &&
+        frame_header.encoding == FrameEncoding::kModular &&
+        frame_header.color_transform == ColorTransform::kNone &&
+        !metadata->bit_depth.floating_point_sample &&
+        main_output.buffer != nullptr && !main_output.callback.IsPresent() &&
+        undo_orientation == Orientation::kIdentity &&
+        frame_header.frame_origin.x0 == 0 &&
+        frame_header.frame_origin.y0 == 0 &&
+        shared->frame_dim.xsize == width &&
+        shared->frame_dim.ysize == height &&
+        shared->frame_dim.xsize_upsampled == width &&
+        shared->frame_dim.ysize_upsampled == height) {
+      bool has_extra_out = false;
+      for (const auto& eo : extra_output) {
+        if (eo.callback.IsPresent() || eo.buffer != nullptr) {
+          has_extra_out = true;
+          break;
+        }
+      }
+      const size_t out_nc = main_output.format.num_channels;
+      const bool want_alpha = (out_nc == 2 || out_nc == 4);
+      const bool is_gray = metadata->color_encoding.IsGray();
+      const size_t bps = metadata->bit_depth.bits_per_sample;
+      const bool matching_u8 =
+          (main_output.format.data_type == JXL_TYPE_UINT8 && bps == 8 &&
+           main_output.bits_per_sample == 8);
+      const bool matching_u16 =
+          (main_output.format.data_type == JXL_TYPE_UINT16 && bps == 16 &&
+           main_output.bits_per_sample == 16);
+      bool alpha_ok = true;
+      if (has_alpha) {
+        if (alpha_c != 3 || metadata->extra_channel_info.empty() ||
+            metadata->extra_channel_info[0].bit_depth.floating_point_sample ||
+            metadata->extra_channel_info[0].bit_depth.bits_per_sample != bps ||
+            metadata->extra_channel_info[0].dim_shift != 0) {
+          alpha_ok = false;
+        }
+      }
+      const bool channels_ok =
+          (is_gray && out_nc >= 1 && out_nc <= 4) ||
+          (!is_gray && (out_nc == 3 || out_nc == 4));
+      const size_t elem_size = matching_u8 ? 1u : 2u;
+      const bool buf_ok =
+          (height == 0 ||
+           (height - 1) * main_output.stride + width * out_nc * elem_size <=
+               main_output.buffer_size);
+      if (!has_extra_out && !(has_alpha && want_alpha && unpremul_alpha) &&
+          (matching_u8 || matching_u16) && alpha_ok && channels_ok && buf_ok) {
+        direct_modular_int_output = true;
+      }
+    }
+
     if (main_output.callback.IsPresent() || main_output.buffer) {
       JXL_RETURN_IF_ERROR(builder.AddStage(GetWriteToOutputStage(
           main_output, width, height, has_alpha, unpremul_alpha, alpha_c,

@@ -269,12 +269,16 @@ class FrameDecoder {
     if (storage_size > group_dec_caches_.size()) {
       group_dec_caches_.resize(storage_size);
     }
+    modular_frame_decoder_.PrepareForThreads(storage_size);
     use_task_id_ = num_threads > num_tasks;
     bool use_noise = (frame_header_.flags & FrameHeader::kNoise) != 0;
     bool use_group_ids =
         (modular_frame_decoder_.UsesFullImage() &&
          (frame_header_.encoding == FrameEncoding::kVarDCT || use_noise));
-    if (dec_state_->render_pipeline) {
+    const bool skip_pipeline_alloc =
+        !decoded_->IsJPEG() && !use_noise &&
+        modular_frame_decoder_.CanDirectGroupOutput(frame_header_, dec_state_);
+    if (dec_state_->render_pipeline && !skip_pipeline_alloc) {
       JXL_RETURN_IF_ERROR(dec_state_->render_pipeline->PrepareForThreads(
           storage_size, use_group_ids));
     }

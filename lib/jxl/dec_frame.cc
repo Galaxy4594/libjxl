@@ -504,10 +504,17 @@ Status FrameDecoder::ProcessACGroup(size_t ac_group_id, PassesReaders& br,
               ac_group_id, gx, gy, group_dim,
               decoded_passes_per_ac_group_[ac_group_id], num_passes);
 
-  RenderPipelineInput render_pipeline_input =
-      dec_state_->render_pipeline->GetInputBuffers(ac_group_id, thread);
+  const bool can_direct =
+      !decoded_->IsJPEG() && (frame_header_.flags & FrameHeader::kNoise) == 0 &&
+      modular_frame_decoder_.CanDirectGroupOutput(frame_header_, dec_state_);
+  RenderPipelineInput render_pipeline_input;
+  if (!can_direct) {
+    render_pipeline_input =
+        dec_state_->render_pipeline->GetInputBuffers(ac_group_id, thread);
+  }
 
   bool should_run_pipeline = true;
+  bool did_direct_output = false;
 
   if (frame_header_.encoding == FrameEncoding::kVarDCT) {
     JXL_RETURN_IF_ERROR(group_dec_caches_[thread].InitOnce(
@@ -540,14 +547,17 @@ Status FrameDecoder::ProcessACGroup(size_t ac_group_id, PassesReaders& br,
       JXL_RETURN_IF_ERROR(modular_frame_decoder_.DecodeGroup(
           frame_header_, mrect, r, minShift, maxShift,
           ModularStreamId::ModularAC(ac_group_id, i),
-          /*zerofill=*/false, dec_state_, &render_pipeline_input,
-          /*allow_truncated=*/false, &modular_pass_ready));
+          /*zerofill=*/false, dec_state_,
+          can_direct ? nullptr : &render_pipeline_input,
+          /*allow_truncated=*/false, &modular_pass_ready, thread,
+          can_direct ? &did_direct_output : nullptr));
     } else {
       JXL_RETURN_IF_ERROR(modular_frame_decoder_.DecodeGroup(
           frame_header_, mrect, nullptr, minShift, maxShift,
           ModularStreamId::ModularAC(ac_group_id, i), /*zerofill=*/true,
-          dec_state_, &render_pipeline_input,
-          /*allow_truncated=*/false, &modular_pass_ready));
+          dec_state_, can_direct ? nullptr : &render_pipeline_input,
+          /*allow_truncated=*/false, &modular_pass_ready, thread,
+          can_direct ? &did_direct_output : nullptr));
     }
     if (modular_pass_ready) modular_ready = true;
   }
@@ -559,7 +569,9 @@ Status FrameDecoder::ProcessACGroup(size_t ac_group_id, PassesReaders& br,
   }
 
   if (!modular_frame_decoder_.UsesFullImage() && !decoded_->IsJPEG()) {
-    if (should_run_pipeline && modular_ready) {
+    if (did_direct_output) {
+      // Output was already written directly to dec_state_->main_output.buffer.
+    } else if (should_run_pipeline && modular_ready) {
       JXL_RETURN_IF_ERROR(render_pipeline_input.Done());
     } else if (force_draw) {
       return JXL_FAILURE("Modular group decoding failed.");

@@ -16,8 +16,10 @@
 
 #include "lib/jxl/ac_strategy.h"
 #include "lib/jxl/base/bits.h"
+#include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/common.h"
 #include "lib/jxl/base/data_parallel.h"
+#include "lib/jxl/base/scope_guard.h"
 #include "lib/jxl/chroma_from_luma.h"
 #include "lib/jxl/dec_ans.h"
 #include "lib/jxl/dec_cache.h"
@@ -47,6 +49,7 @@
 #include "lib/jxl/epf.h"
 #include "lib/jxl/modular/encoding/encoding.h"
 #include "lib/jxl/modular/modular_image.h"
+#include "lib/jxl/modular/transform/palette.h"
 #include "lib/jxl/modular/transform/transform.h"
 
 HWY_BEFORE_NAMESPACE();
@@ -55,8 +58,353 @@ namespace HWY_NAMESPACE {
 
 // These templates are not found via ADL.
 using hwy::HWY_NAMESPACE::Add;
+using hwy::HWY_NAMESPACE::BitCast;
+using hwy::HWY_NAMESPACE::Clamp;
+using hwy::HWY_NAMESPACE::Combine;
+using hwy::HWY_NAMESPACE::DemoteTo;
 using hwy::HWY_NAMESPACE::Mul;
+using hwy::HWY_NAMESPACE::Or;
 using hwy::HWY_NAMESPACE::Rebind;
+using hwy::HWY_NAMESPACE::RebindToUnsigned;
+using hwy::HWY_NAMESPACE::ShiftLeftSame;
+using hwy::HWY_NAMESPACE::ShiftRight;
+using hwy::HWY_NAMESPACE::ShiftRightSame;
+using hwy::HWY_NAMESPACE::StoreInterleaved2;
+using hwy::HWY_NAMESPACE::StoreInterleaved3;
+using hwy::HWY_NAMESPACE::StoreInterleaved4;
+using hwy::HWY_NAMESPACE::Sub;
+using hwy::HWY_NAMESPACE::Twice;
+
+void FusedInvYCoCgRowU8(const size_t xsize,
+                        const pixel_type* const JXL_RESTRICT y_in,
+                        const pixel_type* const JXL_RESTRICT co_in,
+                        const pixel_type* const JXL_RESTRICT cg_in,
+                        const pixel_type* const JXL_RESTRICT a_in,
+                        const size_t out_nc, uint8_t* const JXL_RESTRICT out) {
+  const HWY_FULL(pixel_type) di;
+  const Rebind<uint8_t, decltype(di)> du8;
+  const size_t N = Lanes(di);
+  const auto v255_u8 = Set(du8, 255);
+  auto inv_ycocg = [&](size_t off, hwy::HWY_NAMESPACE::VFromD<decltype(du8)>& r,
+                       hwy::HWY_NAMESPACE::VFromD<decltype(du8)>& g,
+                       hwy::HWY_NAMESPACE::VFromD<decltype(du8)>& b) {
+    auto Y = Load(di, y_in + off);
+    auto Co = Load(di, co_in + off);
+    auto Cg = Load(di, cg_in + off);
+    auto tmp = Sub(Y, ShiftRight<1>(Cg));
+    auto G = Add(Cg, tmp);
+    auto B = Sub(tmp, ShiftRight<1>(Co));
+    auto R = Add(B, Co);
+    r = DemoteTo(du8, R);
+    g = DemoteTo(du8, G);
+    b = DemoteTo(du8, B);
+  };
+  size_t x = 0;
+  if (out_nc == 3) {
+#if HWY_TARGET != HWY_SCALAR
+    const Twice<decltype(du8)> du8_2x;
+    const Twice<decltype(du8_2x)> du8_4x;
+    for (; x + 4 * N <= xsize; x += 4 * N) {
+      hwy::HWY_NAMESPACE::VFromD<decltype(du8)> r0, g0, b0, r1, g1, b1, r2, g2,
+          b2, r3, g3, b3;
+      inv_ycocg(x + 0 * N, r0, g0, b0);
+      inv_ycocg(x + 1 * N, r1, g1, b1);
+      inv_ycocg(x + 2 * N, r2, g2, b2);
+      inv_ycocg(x + 3 * N, r3, g3, b3);
+      auto R = Combine(du8_4x, Combine(du8_2x, r3, r2), Combine(du8_2x, r1, r0));
+      auto G = Combine(du8_4x, Combine(du8_2x, g3, g2), Combine(du8_2x, g1, g0));
+      auto B = Combine(du8_4x, Combine(du8_2x, b3, b2), Combine(du8_2x, b1, b0));
+      StoreInterleaved3(R, G, B, du8_4x, out + 3 * x);
+    }
+#endif
+    for (; x + N <= xsize; x += N) {
+      hwy::HWY_NAMESPACE::VFromD<decltype(du8)> r0, g0, b0;
+      inv_ycocg(x, r0, g0, b0);
+      StoreInterleaved3(r0, g0, b0, du8, out + 3 * x);
+    }
+    for (; x < xsize; x++) {
+      pixel_type Y = y_in[x];
+      pixel_type Co = co_in[x];
+      pixel_type Cg = cg_in[x];
+      pixel_type tmp = PixelAdd(Y, -(Cg >> 1));
+      pixel_type G = PixelAdd(Cg, tmp);
+      pixel_type B = PixelAdd(tmp, -(Co >> 1));
+      pixel_type R = PixelAdd(B, Co);
+      out[3 * x + 0] = static_cast<uint8_t>(Clamp1<pixel_type>(R, 0, 255));
+      out[3 * x + 1] = static_cast<uint8_t>(Clamp1<pixel_type>(G, 0, 255));
+      out[3 * x + 2] = static_cast<uint8_t>(Clamp1<pixel_type>(B, 0, 255));
+    }
+  } else {
+#if HWY_TARGET != HWY_SCALAR
+    const Twice<decltype(du8)> du8_2x;
+    const Twice<decltype(du8_2x)> du8_4x;
+    const auto v255_4x = Set(du8_4x, 255);
+    for (; x + 4 * N <= xsize; x += 4 * N) {
+      hwy::HWY_NAMESPACE::VFromD<decltype(du8)> r0, g0, b0, r1, g1, b1, r2, g2,
+          b2, r3, g3, b3;
+      inv_ycocg(x + 0 * N, r0, g0, b0);
+      inv_ycocg(x + 1 * N, r1, g1, b1);
+      inv_ycocg(x + 2 * N, r2, g2, b2);
+      inv_ycocg(x + 3 * N, r3, g3, b3);
+      auto R = Combine(du8_4x, Combine(du8_2x, r3, r2), Combine(du8_2x, r1, r0));
+      auto G = Combine(du8_4x, Combine(du8_2x, g3, g2), Combine(du8_2x, g1, g0));
+      auto B = Combine(du8_4x, Combine(du8_2x, b3, b2), Combine(du8_2x, b1, b0));
+      auto A = a_in ? Combine(du8_4x,
+                              Combine(du8_2x, DemoteTo(du8, Load(di, a_in + x + 3 * N)),
+                                      DemoteTo(du8, Load(di, a_in + x + 2 * N))),
+                              Combine(du8_2x, DemoteTo(du8, Load(di, a_in + x + 1 * N)),
+                                      DemoteTo(du8, Load(di, a_in + x + 0 * N))))
+                    : v255_4x;
+      StoreInterleaved4(R, G, B, A, du8_4x, out + 4 * x);
+    }
+#endif
+    for (; x + N <= xsize; x += N) {
+      hwy::HWY_NAMESPACE::VFromD<decltype(du8)> r0, g0, b0;
+      inv_ycocg(x, r0, g0, b0);
+      auto A = a_in ? DemoteTo(du8, Load(di, a_in + x)) : v255_u8;
+      StoreInterleaved4(r0, g0, b0, A, du8, out + 4 * x);
+    }
+    for (; x < xsize; x++) {
+      pixel_type Y = y_in[x];
+      pixel_type Co = co_in[x];
+      pixel_type Cg = cg_in[x];
+      pixel_type tmp = PixelAdd(Y, -(Cg >> 1));
+      pixel_type G = PixelAdd(Cg, tmp);
+      pixel_type B = PixelAdd(tmp, -(Co >> 1));
+      pixel_type R = PixelAdd(B, Co);
+      out[4 * x + 0] = static_cast<uint8_t>(Clamp1<pixel_type>(R, 0, 255));
+      out[4 * x + 1] = static_cast<uint8_t>(Clamp1<pixel_type>(G, 0, 255));
+      out[4 * x + 2] = static_cast<uint8_t>(Clamp1<pixel_type>(B, 0, 255));
+      out[4 * x + 3] =
+          a_in ? static_cast<uint8_t>(Clamp1<pixel_type>(a_in[x], 0, 255))
+               : 255;
+    }
+  }
+}
+
+void FusedInvYCoCgRowU16(const size_t xsize,
+                         const pixel_type* const JXL_RESTRICT y_in,
+                         const pixel_type* const JXL_RESTRICT co_in,
+                         const pixel_type* const JXL_RESTRICT cg_in,
+                         const pixel_type* const JXL_RESTRICT a_in,
+                         const size_t out_nc, const bool swap_endian,
+                         uint16_t* const JXL_RESTRICT out) {
+  const HWY_FULL(pixel_type) di;
+  const RebindToUnsigned<decltype(di)> du32;
+  const Rebind<uint16_t, decltype(di)> du16;
+  const size_t N = Lanes(di);
+  const auto vzero = Zero(di);
+  const auto vmax = Set(di, 65535);
+  const auto v65535_u16 = Set(du16, 65535);
+  auto maybe_swap = [&](hwy::HWY_NAMESPACE::VFromD<decltype(du16)> v) {
+    return swap_endian ? Or(ShiftRightSame(v, 8), ShiftLeftSame(v, 8)) : v;
+  };
+  auto maybe_swap_scalar = [&](uint16_t v) -> uint16_t {
+    return swap_endian ? JXL_BSWAP16(v) : v;
+  };
+  size_t x = 0;
+  if (out_nc == 3) {
+    for (; x + N <= xsize; x += N) {
+      auto Y = Load(di, y_in + x);
+      auto Co = Load(di, co_in + x);
+      auto Cg = Load(di, cg_in + x);
+      auto tmp = Sub(Y, ShiftRight<1>(Cg));
+      auto G = Clamp(Add(Cg, tmp), vzero, vmax);
+      auto B = Sub(tmp, ShiftRight<1>(Co));
+      auto R = Clamp(Add(B, Co), vzero, vmax);
+      B = Clamp(B, vzero, vmax);
+      StoreInterleaved3(maybe_swap(DemoteTo(du16, BitCast(du32, R))),
+                        maybe_swap(DemoteTo(du16, BitCast(du32, G))),
+                        maybe_swap(DemoteTo(du16, BitCast(du32, B))), du16,
+                        out + 3 * x);
+    }
+    for (; x < xsize; x++) {
+      pixel_type Y = y_in[x];
+      pixel_type Co = co_in[x];
+      pixel_type Cg = cg_in[x];
+      pixel_type tmp = PixelAdd(Y, -(Cg >> 1));
+      pixel_type G = PixelAdd(Cg, tmp);
+      pixel_type B = PixelAdd(tmp, -(Co >> 1));
+      pixel_type R = PixelAdd(B, Co);
+      out[3 * x + 0] = maybe_swap_scalar(
+          static_cast<uint16_t>(Clamp1<pixel_type>(R, 0, 65535)));
+      out[3 * x + 1] = maybe_swap_scalar(
+          static_cast<uint16_t>(Clamp1<pixel_type>(G, 0, 65535)));
+      out[3 * x + 2] = maybe_swap_scalar(
+          static_cast<uint16_t>(Clamp1<pixel_type>(B, 0, 65535)));
+    }
+  } else {
+    for (; x + N <= xsize; x += N) {
+      auto Y = Load(di, y_in + x);
+      auto Co = Load(di, co_in + x);
+      auto Cg = Load(di, cg_in + x);
+      auto tmp = Sub(Y, ShiftRight<1>(Cg));
+      auto G = Clamp(Add(Cg, tmp), vzero, vmax);
+      auto B = Sub(tmp, ShiftRight<1>(Co));
+      auto R = Clamp(Add(B, Co), vzero, vmax);
+      B = Clamp(B, vzero, vmax);
+      auto A = a_in ? maybe_swap(DemoteTo(
+                          du16, BitCast(du32, Clamp(Load(di, a_in + x), vzero,
+                                                    vmax))))
+                    : v65535_u16;
+      StoreInterleaved4(maybe_swap(DemoteTo(du16, BitCast(du32, R))),
+                        maybe_swap(DemoteTo(du16, BitCast(du32, G))),
+                        maybe_swap(DemoteTo(du16, BitCast(du32, B))), A, du16,
+                        out + 4 * x);
+    }
+    for (; x < xsize; x++) {
+      pixel_type Y = y_in[x];
+      pixel_type Co = co_in[x];
+      pixel_type Cg = cg_in[x];
+      pixel_type tmp = PixelAdd(Y, -(Cg >> 1));
+      pixel_type G = PixelAdd(Cg, tmp);
+      pixel_type B = PixelAdd(tmp, -(Co >> 1));
+      pixel_type R = PixelAdd(B, Co);
+      out[4 * x + 0] = maybe_swap_scalar(
+          static_cast<uint16_t>(Clamp1<pixel_type>(R, 0, 65535)));
+      out[4 * x + 1] = maybe_swap_scalar(
+          static_cast<uint16_t>(Clamp1<pixel_type>(G, 0, 65535)));
+      out[4 * x + 2] = maybe_swap_scalar(
+          static_cast<uint16_t>(Clamp1<pixel_type>(B, 0, 65535)));
+      out[4 * x + 3] =
+          a_in ? maybe_swap_scalar(
+                     static_cast<uint16_t>(Clamp1<pixel_type>(a_in[x], 0, 65535)))
+               : 65535;
+    }
+  }
+}
+
+void DirectIntRowU8(const size_t xsize,
+                    const pixel_type* const JXL_RESTRICT c0,
+                    const pixel_type* const JXL_RESTRICT c1,
+                    const pixel_type* const JXL_RESTRICT c2,
+                    const pixel_type* const JXL_RESTRICT a_in,
+                    const size_t out_nc, uint8_t* const JXL_RESTRICT out) {
+  const HWY_FULL(pixel_type) di;
+  const RebindToUnsigned<decltype(di)> du32;
+  const Rebind<uint8_t, decltype(di)> du8;
+  const size_t N = Lanes(di);
+  const auto vzero = Zero(di);
+  const auto vmax = Set(di, 255);
+  const auto v255_u8 = Set(du8, 255);
+  auto load_u8 = [&](const pixel_type* p, size_t x) {
+    return DemoteTo(du8, BitCast(du32, Clamp(LoadU(di, p + x), vzero, vmax)));
+  };
+  size_t x = 0;
+  if (out_nc == 1) {
+    for (; x + N <= xsize; x += N) {
+      StoreU(load_u8(c0, x), du8, out + x);
+    }
+    for (; x < xsize; x++) {
+      out[x] = static_cast<uint8_t>(Clamp1<pixel_type>(c0[x], 0, 255));
+    }
+  } else if (out_nc == 2) {
+    for (; x + N <= xsize; x += N) {
+      auto A = a_in ? load_u8(a_in, x) : v255_u8;
+      StoreInterleaved2(load_u8(c0, x), A, du8, out + 2 * x);
+    }
+    for (; x < xsize; x++) {
+      out[2 * x + 0] = static_cast<uint8_t>(Clamp1<pixel_type>(c0[x], 0, 255));
+      out[2 * x + 1] =
+          a_in ? static_cast<uint8_t>(Clamp1<pixel_type>(a_in[x], 0, 255))
+               : 255;
+    }
+  } else if (out_nc == 3) {
+    const pixel_type* p1 = c1 ? c1 : c0;
+    const pixel_type* p2 = c2 ? c2 : c0;
+    for (; x + N <= xsize; x += N) {
+      StoreInterleaved3(load_u8(c0, x), load_u8(p1, x), load_u8(p2, x), du8,
+                        out + 3 * x);
+    }
+    for (; x < xsize; x++) {
+      out[3 * x + 0] = static_cast<uint8_t>(Clamp1<pixel_type>(c0[x], 0, 255));
+      out[3 * x + 1] = static_cast<uint8_t>(Clamp1<pixel_type>(p1[x], 0, 255));
+      out[3 * x + 2] = static_cast<uint8_t>(Clamp1<pixel_type>(p2[x], 0, 255));
+    }
+  } else {
+    const pixel_type* p1 = c1 ? c1 : c0;
+    const pixel_type* p2 = c2 ? c2 : c0;
+    for (; x + N <= xsize; x += N) {
+      auto A = a_in ? load_u8(a_in, x) : v255_u8;
+      StoreInterleaved4(load_u8(c0, x), load_u8(p1, x), load_u8(p2, x), A, du8,
+                        out + 4 * x);
+    }
+    for (; x < xsize; x++) {
+      out[4 * x + 0] = static_cast<uint8_t>(Clamp1<pixel_type>(c0[x], 0, 255));
+      out[4 * x + 1] = static_cast<uint8_t>(Clamp1<pixel_type>(p1[x], 0, 255));
+      out[4 * x + 2] = static_cast<uint8_t>(Clamp1<pixel_type>(p2[x], 0, 255));
+      out[4 * x + 3] =
+          a_in ? static_cast<uint8_t>(Clamp1<pixel_type>(a_in[x], 0, 255))
+               : 255;
+    }
+  }
+}
+
+void DirectIntRowU16(const size_t xsize,
+                     const pixel_type* const JXL_RESTRICT c0,
+                     const pixel_type* const JXL_RESTRICT c1,
+                     const pixel_type* const JXL_RESTRICT c2,
+                     const pixel_type* const JXL_RESTRICT a_in,
+                     const size_t out_nc, const bool swap_endian,
+                     uint16_t* const JXL_RESTRICT out) {
+  const HWY_FULL(pixel_type) di;
+  const RebindToUnsigned<decltype(di)> du32;
+  const Rebind<uint16_t, decltype(di)> du16;
+  const size_t N = Lanes(di);
+  const auto vzero = Zero(di);
+  const auto vmax = Set(di, 65535);
+  const auto v65535_u16 = Set(du16, 65535);
+  auto load_u16 = [&](const pixel_type* p, size_t x) {
+    auto v = DemoteTo(du16, BitCast(du32, Clamp(LoadU(di, p + x), vzero, vmax)));
+    return swap_endian ? Or(ShiftRightSame(v, 8), ShiftLeftSame(v, 8)) : v;
+  };
+  auto sc = [&](pixel_type val) -> uint16_t {
+    uint16_t u = static_cast<uint16_t>(Clamp1<pixel_type>(val, 0, 65535));
+    return swap_endian ? JXL_BSWAP16(u) : u;
+  };
+  size_t x = 0;
+  if (out_nc == 1) {
+    for (; x + N <= xsize; x += N) {
+      StoreU(load_u16(c0, x), du16, out + x);
+    }
+    for (; x < xsize; x++) out[x] = sc(c0[x]);
+  } else if (out_nc == 2) {
+    for (; x + N <= xsize; x += N) {
+      auto A = a_in ? load_u16(a_in, x) : v65535_u16;
+      StoreInterleaved2(load_u16(c0, x), A, du16, out + 2 * x);
+    }
+    for (; x < xsize; x++) {
+      out[2 * x + 0] = sc(c0[x]);
+      out[2 * x + 1] = a_in ? sc(a_in[x]) : 65535;
+    }
+  } else if (out_nc == 3) {
+    const pixel_type* p1 = c1 ? c1 : c0;
+    const pixel_type* p2 = c2 ? c2 : c0;
+    for (; x + N <= xsize; x += N) {
+      StoreInterleaved3(load_u16(c0, x), load_u16(p1, x), load_u16(p2, x), du16,
+                        out + 3 * x);
+    }
+    for (; x < xsize; x++) {
+      out[3 * x + 0] = sc(c0[x]);
+      out[3 * x + 1] = sc(p1[x]);
+      out[3 * x + 2] = sc(p2[x]);
+    }
+  } else {
+    const pixel_type* p1 = c1 ? c1 : c0;
+    const pixel_type* p2 = c2 ? c2 : c0;
+    for (; x + N <= xsize; x += N) {
+      auto A = a_in ? load_u16(a_in, x) : v65535_u16;
+      StoreInterleaved4(load_u16(c0, x), load_u16(p1, x), load_u16(p2, x), A,
+                        du16, out + 4 * x);
+    }
+    for (; x < xsize; x++) {
+      out[4 * x + 0] = sc(c0[x]);
+      out[4 * x + 1] = sc(p1[x]);
+      out[4 * x + 2] = sc(p2[x]);
+      out[4 * x + 3] = a_in ? sc(a_in[x]) : 65535;
+    }
+  }
+}
 
 void MultiplySum(const size_t xsize,
                  const pixel_type* const JXL_RESTRICT row_in,
@@ -109,9 +457,13 @@ HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
 namespace jxl {
-HWY_EXPORT(MultiplySum);       // Local function
-HWY_EXPORT(RgbFromSingle);     // Local function
-HWY_EXPORT(SingleFromSingle);  // Local function
+HWY_EXPORT(MultiplySum);          // Local function
+HWY_EXPORT(RgbFromSingle);        // Local function
+HWY_EXPORT(SingleFromSingle);     // Local function
+HWY_EXPORT(FusedInvYCoCgRowU8);   // Local function
+HWY_EXPORT(FusedInvYCoCgRowU16);  // Local function
+HWY_EXPORT(DirectIntRowU8);       // Local function
+HWY_EXPORT(DirectIntRowU16);      // Local function
 
 // Slow conversion using double precision multiplication, only
 // needed when the bit depth is too high for single precision
@@ -310,7 +662,17 @@ Status ModularFrameDecoder::DecodeGlobalInfo(BitReader* reader,
     if (gi.transform.size() == 1 && gi.transform[0].id == TransformId::kRCT) {
       global_transform = gi.transform;
       gi.transform.clear();
-      // TODO(jon): also move no-delta-palette out (trickier though)
+    } else if (gi.transform.size() == 1 &&
+               gi.transform[0].id == TransformId::kPalette &&
+               gi.transform[0].nb_deltas == 0 &&
+               gi.transform[0].predictor == Predictor::Zero &&
+               gi.transform[0].begin_c == 0 && gi.nb_meta_channels == 1 &&
+               gi.channel.size() >= 2 && gi.channel[0].w > 0 &&
+               gi.channel[0].h == gi.transform[0].num_c) {
+      global_palette_ = std::move(gi.channel[0].plane);
+      global_palette_num_c_ = gi.transform[0].num_c;
+      global_transform = gi.transform;
+      gi.transform.clear();
     }
   }
   // Only allocate full-image planes if MaybeDropFullImage() will keep them.
@@ -325,6 +687,346 @@ Status ModularFrameDecoder::DecodeGlobalInfo(BitReader* reader,
   JXL_DEBUG_V(6, "DecodeGlobalInfo: full_image (with transforms) %s",
               full_image.DebugString().c_str());
   return dec_status;
+}
+
+namespace {
+
+Status DirectImageToOutput(const FrameHeader& frame_header, const Image& gi,
+                           const Rect& dst_rect,
+                           const PassesDecoderState* dec_state,
+                           ThreadPool* pool) {
+  const auto* metadata = frame_header.nonserialized_metadata;
+  const bool is_gray = metadata->m.color_encoding.IsGray();
+  const bool has_alpha = metadata->m.HasAlpha();
+  const ImageOutput& out = dec_state->main_output;
+  const size_t out_nc = out.format.num_channels;
+  const bool is_u8 = (out.format.data_type == JXL_TYPE_UINT8);
+  const bool swap_endian = SwapEndianness(out.format.endianness);
+  const size_t xsize = std::min(dst_rect.xsize(), gi.w);
+  const size_t ysize = std::min(dst_rect.ysize(), gi.h);
+  const size_t req_color = is_gray ? 1u : 3u;
+  if (gi.channel.size() < req_color) {
+    return JXL_FAILURE("Insufficient modular channels for direct output");
+  }
+  const size_t c_alpha = is_gray ? 1 : 3;
+  const bool use_alpha =
+      has_alpha && (out_nc == 2 || out_nc == 4) && c_alpha < gi.channel.size();
+  for (size_t c = 0; c < req_color; c++) {
+    if (gi.channel[c].w < xsize || gi.channel[c].h < ysize) {
+      return JXL_FAILURE("Modular channel dimensions smaller than output rect");
+    }
+  }
+  if (use_alpha &&
+      (gi.channel[c_alpha].w < xsize || gi.channel[c_alpha].h < ysize)) {
+    return JXL_FAILURE("Modular alpha dimensions smaller than output rect");
+  }
+  const size_t elem_size = is_u8 ? 1u : 2u;
+  uint8_t* const base_out =
+      reinterpret_cast<uint8_t*>(out.buffer) +
+      dst_rect.y0() * out.stride + dst_rect.x0() * out_nc * elem_size;
+  const size_t stride = out.stride;
+
+  const auto process_row = [&](const uint32_t task, size_t) -> Status {
+    const size_t y = task;
+    const pixel_type* c0 = gi.channel[0].Row(y);
+    const pixel_type* c1 = is_gray ? nullptr : gi.channel[1].Row(y);
+    const pixel_type* c2 = is_gray ? nullptr : gi.channel[2].Row(y);
+    const pixel_type* a_in = use_alpha ? gi.channel[c_alpha].Row(y) : nullptr;
+    if (is_u8) {
+      HWY_DYNAMIC_DISPATCH(DirectIntRowU8)
+      (xsize, c0, c1, c2, a_in, out_nc, base_out + y * stride);
+    } else {
+      HWY_DYNAMIC_DISPATCH(DirectIntRowU16)
+      (xsize, c0, c1, c2, a_in, out_nc, swap_endian,
+       reinterpret_cast<uint16_t*>(base_out + y * stride));
+    }
+    return true;
+  };
+  return RunOnPool(pool, 0, ysize, ThreadPool::NoInit, process_row,
+                   "DirectModularIntToOut");
+}
+
+Status ApplyGroupPalette(Image& gi, const Plane<pixel_type>& palette_plane,
+                         uint32_t num_c, JxlMemoryManager* memory_manager) {
+  JXL_ENSURE(!gi.channel.empty());
+  const size_t w = gi.channel[0].w;
+  const size_t h = gi.channel[0].h;
+  const int nb = static_cast<int>(num_c);
+  const int pal_w = static_cast<int>(palette_plane.xsize());
+  const ptrdiff_t pal_onerow = palette_plane.PixelsPerRow();
+  const pixel_type* const JXL_RESTRICT p_palette = palette_plane.Row(0);
+  const int bit_depth = std::min(gi.bitdepth, 24);
+  for (int i = 1; i < nb; i++) {
+    JXL_ASSIGN_OR_RETURN(
+        Channel c, Channel::Create(memory_manager, w, h, gi.channel[0].hshift,
+                                   gi.channel[0].vshift));
+    gi.channel.insert(gi.channel.begin() + 1, std::move(c));
+  }
+  if (w == 0) return true;
+  if (nb == 1) {
+    for (size_t y = 0; y < h; y++) {
+      pixel_type* JXL_RESTRICT p = gi.channel[0].Row(y);
+      for (size_t x = 0; x < w; x++) {
+        const int idx = Clamp1<int>(p[x], 0, pal_w - 1);
+        p[x] = p_palette[idx];
+      }
+    }
+  } else {
+    pixel_type* p_out_stack[8];
+    std::vector<pixel_type*> p_out_vec;
+    pixel_type** p_out = p_out_stack;
+    if (nb > 8) {
+      p_out_vec.resize(nb);
+      p_out = p_out_vec.data();
+    }
+    for (size_t y = 0; y < h; y++) {
+      const pixel_type* p_index = gi.channel[0].Row(y);
+      for (int c = 0; c < nb; c++) p_out[c] = gi.channel[c].Row(y);
+      for (size_t x = 0; x < w; x++) {
+        const int idx = p_index[x];
+        if (JXL_LIKELY(static_cast<uint32_t>(idx) <
+                       static_cast<uint32_t>(pal_w))) {
+          for (int c = 0; c < nb; c++) {
+            p_out[c][x] = p_palette[c * pal_onerow + idx];
+          }
+        } else {
+          for (int c = 0; c < nb; c++) {
+            p_out[c][x] = palette_internal::GetPaletteValue(
+                p_palette, idx, c, pal_w, pal_onerow, bit_depth);
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+Status DirectPaletteToOutput(const FrameHeader& frame_header, const Image& gi,
+                             const Plane<pixel_type>& palette_plane,
+                             uint32_t pal_nc, const Rect& dst_rect,
+                             const PassesDecoderState* dec_state) {
+  const auto* metadata = frame_header.nonserialized_metadata;
+  const bool is_gray = metadata->m.color_encoding.IsGray();
+  const bool has_alpha = metadata->m.HasAlpha();
+  const ImageOutput& out = dec_state->main_output;
+  const size_t out_nc = out.format.num_channels;
+  const bool is_u8 = (out.format.data_type == JXL_TYPE_UINT8);
+  const bool swap_endian = SwapEndianness(out.format.endianness);
+  const size_t xsize = std::min(dst_rect.xsize(), gi.w);
+  const size_t ysize = std::min(dst_rect.ysize(), gi.h);
+  const int pal_w = static_cast<int>(palette_plane.xsize());
+  const ptrdiff_t pal_onerow = palette_plane.PixelsPerRow();
+  const pixel_type* const JXL_RESTRICT p_palette = palette_plane.Row(0);
+  const int bit_depth = std::min(gi.bitdepth, 24);
+  const size_t elem_size = is_u8 ? 1u : 2u;
+  uint8_t* const base_out =
+      reinterpret_cast<uint8_t*>(out.buffer) +
+      dst_rect.y0() * out.stride + dst_rect.x0() * out_nc * elem_size;
+  const size_t stride = out.stride;
+
+  // Separate alpha channel if palette only covers color channels.
+  const bool sep_alpha =
+      has_alpha && (out_nc == 2 || out_nc == 4) &&
+      pal_nc == (is_gray ? 1u : 3u) && gi.channel.size() >= 2;
+  const bool pal_has_alpha =
+      has_alpha && (out_nc == 2 || out_nc == 4) &&
+      pal_nc == (is_gray ? 2u : 4u);
+
+  if (is_u8) {
+    // Pre-pack up to 512 entries on stack (2 KiB) for fast L1D lookup.
+    constexpr int kStackPal = 512;
+    uint32_t stack_lut[kStackPal];
+    std::vector<uint32_t> heap_lut;
+    uint32_t* lut = stack_lut;
+    if (pal_w > kStackPal) {
+      heap_lut.resize(pal_w);
+      lut = heap_lut.data();
+    }
+    const pixel_type* p0 = palette_plane.Row(0);
+    const pixel_type* p1 = (!is_gray && pal_nc >= 3) ? palette_plane.Row(1) : p0;
+    const pixel_type* p2 = (!is_gray && pal_nc >= 3) ? palette_plane.Row(2) : p0;
+    const pixel_type* pa =
+        pal_has_alpha ? palette_plane.Row(is_gray ? 1 : 3) : nullptr;
+    for (int i = 0; i < pal_w; i++) {
+      uint8_t c0 = static_cast<uint8_t>(Clamp1<pixel_type>(p0[i], 0, 255));
+      uint8_t c1 = static_cast<uint8_t>(Clamp1<pixel_type>(p1[i], 0, 255));
+      uint8_t c2 = static_cast<uint8_t>(Clamp1<pixel_type>(p2[i], 0, 255));
+      uint8_t ca =
+          pa ? static_cast<uint8_t>(Clamp1<pixel_type>(pa[i], 0, 255)) : 255;
+      if (out_nc == 1) {
+        lut[i] = c0;
+      } else if (out_nc == 2) {
+        lut[i] = uint32_t{c0} | (uint32_t{ca} << 8);
+      } else {
+        lut[i] = uint32_t{c0} | (uint32_t{c1} << 8) | (uint32_t{c2} << 16) |
+                 (uint32_t{ca} << 24);
+      }
+    }
+    auto slow_pixel = [&](int idx, uint8_t* dst, pixel_type sep_a) {
+      if (pal_nc == 1) idx = Clamp1<int>(idx, 0, pal_w - 1);
+      auto getc = [&](size_t c) -> uint8_t {
+        pixel_type v = palette_internal::GetPaletteValue(
+            p_palette, idx, c, pal_w, pal_onerow, bit_depth);
+        return static_cast<uint8_t>(Clamp1<pixel_type>(v, 0, 255));
+      };
+      uint8_t c0 = getc(0);
+      uint8_t c1 = (!is_gray && pal_nc >= 3) ? getc(1) : c0;
+      uint8_t c2 = (!is_gray && pal_nc >= 3) ? getc(2) : c0;
+      uint8_t ca = pal_has_alpha
+                       ? getc(is_gray ? 1 : 3)
+                       : (sep_alpha ? static_cast<uint8_t>(
+                                          Clamp1<pixel_type>(sep_a, 0, 255))
+                                    : 255);
+      if (out_nc == 1) {
+        dst[0] = c0;
+      } else if (out_nc == 2) {
+        dst[0] = c0;
+        dst[1] = ca;
+      } else if (out_nc == 3) {
+        dst[0] = c0;
+        dst[1] = c1;
+        dst[2] = c2;
+      } else {
+        dst[0] = c0;
+        dst[1] = c1;
+        dst[2] = c2;
+        dst[3] = ca;
+      }
+    };
+
+    for (size_t y = 0; y < ysize; y++) {
+      const pixel_type* JXL_RESTRICT idx_row = gi.channel[0].Row(y);
+      const pixel_type* JXL_RESTRICT a_row =
+          sep_alpha ? gi.channel[1].Row(y) : nullptr;
+      uint8_t* JXL_RESTRICT row_out = base_out + y * stride;
+      if (out_nc == 3) {
+        size_t x = 0;
+        // Write 4 bytes per pixel for x + 1 < xsize (safe: overlaps next pixel).
+        for (; x + 1 < xsize; x++) {
+          int idx = idx_row[x];
+          if (JXL_LIKELY(static_cast<uint32_t>(idx) <
+                         static_cast<uint32_t>(pal_w))) {
+            uint32_t px = lut[idx];
+            StoreLE32(px, row_out + 3 * x);
+          } else {
+            slow_pixel(idx, row_out + 3 * x, 255);
+          }
+        }
+        if (x < xsize) {
+          int idx = idx_row[x];
+          if (JXL_LIKELY(static_cast<uint32_t>(idx) <
+                         static_cast<uint32_t>(pal_w))) {
+            uint32_t px = lut[idx];
+            row_out[3 * x + 0] = static_cast<uint8_t>(px);
+            row_out[3 * x + 1] = static_cast<uint8_t>(px >> 8);
+            row_out[3 * x + 2] = static_cast<uint8_t>(px >> 16);
+          } else {
+            slow_pixel(idx, row_out + 3 * x, 255);
+          }
+        }
+      } else if (out_nc == 4 && !sep_alpha) {
+        for (size_t x = 0; x < xsize; x++) {
+          int idx = idx_row[x];
+          if (JXL_LIKELY(static_cast<uint32_t>(idx) <
+                         static_cast<uint32_t>(pal_w))) {
+            uint32_t px = lut[idx];
+            StoreLE32(px, row_out + 4 * x);
+          } else {
+            slow_pixel(idx, row_out + 4 * x, 255);
+          }
+        }
+      } else {
+        for (size_t x = 0; x < xsize; x++) {
+          int idx = idx_row[x];
+          pixel_type sa = a_row ? a_row[x] : 255;
+          if (JXL_LIKELY(static_cast<uint32_t>(idx) <
+                         static_cast<uint32_t>(pal_w))) {
+            uint32_t px = lut[idx];
+            if (out_nc == 1) {
+              row_out[x] = static_cast<uint8_t>(px);
+            } else if (out_nc == 2) {
+              row_out[2 * x + 0] = static_cast<uint8_t>(px);
+              row_out[2 * x + 1] =
+                  sep_alpha
+                      ? static_cast<uint8_t>(Clamp1<pixel_type>(sa, 0, 255))
+                      : static_cast<uint8_t>(px >> 8);
+            } else {
+              row_out[4 * x + 0] = static_cast<uint8_t>(px);
+              row_out[4 * x + 1] = static_cast<uint8_t>(px >> 8);
+              row_out[4 * x + 2] = static_cast<uint8_t>(px >> 16);
+              row_out[4 * x + 3] =
+                  static_cast<uint8_t>(Clamp1<pixel_type>(sa, 0, 255));
+            }
+          } else {
+            slow_pixel(idx, row_out + out_nc * x, sa);
+          }
+        }
+      }
+    }
+  } else {
+    auto cvt16 = [&](pixel_type v) -> uint16_t {
+      uint16_t u = static_cast<uint16_t>(Clamp1<pixel_type>(v, 0, 65535));
+      return swap_endian ? JXL_BSWAP16(u) : u;
+    };
+    for (size_t y = 0; y < ysize; y++) {
+      const pixel_type* JXL_RESTRICT idx_row = gi.channel[0].Row(y);
+      const pixel_type* JXL_RESTRICT a_row =
+          sep_alpha ? gi.channel[1].Row(y) : nullptr;
+      uint16_t* JXL_RESTRICT row_out =
+          reinterpret_cast<uint16_t*>(base_out + y * stride);
+      for (size_t x = 0; x < xsize; x++) {
+        int idx = idx_row[x];
+        if (pal_nc == 1) idx = Clamp1<int>(idx, 0, pal_w - 1);
+        auto get16 = [&](size_t c) -> uint16_t {
+          pixel_type v =
+              JXL_LIKELY(static_cast<uint32_t>(idx) <
+                         static_cast<uint32_t>(pal_w))
+                  ? p_palette[c * pal_onerow + idx]
+                  : palette_internal::GetPaletteValue(p_palette, idx, c, pal_w,
+                                                      pal_onerow, bit_depth);
+          return cvt16(v);
+        };
+        uint16_t c0 = get16(0);
+        uint16_t c1 = (!is_gray && pal_nc >= 3) ? get16(1) : c0;
+        uint16_t c2 = (!is_gray && pal_nc >= 3) ? get16(2) : c0;
+        uint16_t ca = pal_has_alpha ? get16(is_gray ? 1 : 3)
+                                    : (sep_alpha ? cvt16(a_row[x]) : 65535);
+        if (out_nc == 1) {
+          row_out[x] = c0;
+        } else if (out_nc == 2) {
+          row_out[2 * x + 0] = c0;
+          row_out[2 * x + 1] = ca;
+        } else if (out_nc == 3) {
+          row_out[3 * x + 0] = c0;
+          row_out[3 * x + 1] = c1;
+          row_out[3 * x + 2] = c2;
+        } else {
+          row_out[4 * x + 0] = c0;
+          row_out[4 * x + 1] = c1;
+          row_out[4 * x + 2] = c2;
+          row_out[4 * x + 3] = ca;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ModularFrameDecoder::CanDirectGroupOutput(
+    const FrameHeader& frame_header,
+    const PassesDecoderState* dec_state) const {
+  if (!dec_state || !dec_state->direct_modular_int_output) return false;
+  if (use_full_image || !do_color || !all_same_shift) return false;
+  if (frame_header.encoding != FrameEncoding::kModular) return false;
+  if (global_transform.size() > 1) return false;
+  for (size_t c = full_image.nb_meta_channels; c < full_image.channel.size();
+       c++) {
+    const Channel& fc = full_image.channel[c];
+    if (fc.hshift != 0 || fc.vshift != 0) return false;
+  }
+  return true;
 }
 
 void ModularFrameDecoder::MaybeDropFullImage() {
@@ -342,7 +1044,8 @@ Status ModularFrameDecoder::DecodeGroup(
     const FrameHeader& frame_header, const Rect& rect, BitReader* reader,
     int minShift, int maxShift, const ModularStreamId& stream, bool zerofill,
     PassesDecoderState* dec_state, RenderPipelineInput* render_pipeline_input,
-    bool allow_truncated, bool* should_run_pipeline) {
+    bool allow_truncated, bool* should_run_pipeline, size_t thread_id,
+    bool* did_direct_output) {
   JXL_DEBUG_V(6, "Decoding %s with rect %s and shift bracket %d..%d %s",
               stream.DebugString().c_str(), Description(rect).c_str(), minShift,
               maxShift, zerofill ? "using zerofill" : "");
@@ -352,6 +1055,7 @@ Status ModularFrameDecoder::DecodeGroup(
   const size_t ysize = rect.ysize();
   JXL_ASSIGN_OR_RETURN(Image gi, Image::Create(memory_manager_, xsize, ysize,
                                                full_image.bitdepth, 0));
+  gi.channel.reserve(full_image.channel.size());
   // start at the first bigger-than-groupsize non-metachannel
   size_t c = full_image.nb_meta_channels;
   for (; c < full_image.channel.size(); c++) {
@@ -359,6 +1063,9 @@ Status ModularFrameDecoder::DecodeGroup(
     if (fc.w > frame_dim.group_dim || fc.h > frame_dim.group_dim) break;
   }
   size_t beginc = c;
+  const bool can_use_scratch =
+      !use_full_image && thread_id < group_scratch_.size();
+  size_t scratch_idx = 0;
   for (; c < full_image.channel.size(); c++) {
     Channel& fc = full_image.channel[c];
     int shift = std::min(fc.hshift, fc.vshift);
@@ -373,6 +1080,40 @@ Status ModularFrameDecoder::DecodeGroup(
         memset(row_out, 0, r.xsize() * sizeof(*row_out));
       }
     } else {
+      if (can_use_scratch && r.xsize() <= frame_dim.group_dim &&
+          r.ysize() <= frame_dim.group_dim) {
+        auto& pool_planes = group_scratch_[thread_id].planes;
+        if (scratch_idx < pool_planes.size() &&
+            pool_planes[scratch_idx].xsize() == frame_dim.group_dim &&
+            pool_planes[scratch_idx].ysize() == frame_dim.group_dim) {
+          Channel gc = Channel::CreateEmpty(memory_manager_, r.xsize(),
+                                            r.ysize(), fc.hshift, fc.vshift);
+          gc.plane = std::move(pool_planes[scratch_idx]);
+          if (zerofill) {
+            for (size_t y = 0; y < r.ysize(); ++y) {
+              memset(gc.Row(y), 0, r.xsize() * sizeof(pixel_type));
+            }
+          }
+          gi.channel.emplace_back(std::move(gc));
+          scratch_idx++;
+          continue;
+        }
+        if (r.xsize() == frame_dim.group_dim &&
+            r.ysize() == frame_dim.group_dim) {
+          // Allocate a full group_dim x group_dim scratch plane so both
+          // interior and subsequent edge groups reuse it on this thread.
+          Channel gc = Channel::CreateEmpty(memory_manager_, r.xsize(),
+                                            r.ysize(), fc.hshift, fc.vshift);
+          JXL_ASSIGN_OR_RETURN(
+              gc.plane, Plane<pixel_type>::Create(memory_manager_,
+                                                  frame_dim.group_dim,
+                                                  frame_dim.group_dim));
+          if (zerofill) ZeroFillImage(&gc.plane);
+          gi.channel.emplace_back(std::move(gc));
+          scratch_idx++;
+          continue;
+        }
+      }
       JXL_ASSIGN_OR_RETURN(
           Channel gc, Channel::Create(memory_manager_, r.xsize(), r.ysize()));
       if (zerofill) ZeroFillImage(&gc.plane);
@@ -382,6 +1123,22 @@ Status ModularFrameDecoder::DecodeGroup(
     }
   }
   if (zerofill && use_full_image) return true;
+  // Return full-size planes back to thread scratch pool on exit.
+  auto return_scratch = MakeScopeGuard([&]() {
+    if (!can_use_scratch) return;
+    auto& pool_planes = group_scratch_[thread_id].planes;
+    size_t slot = 0;
+    for (auto& ch : gi.channel) {
+      if (ch.plane.xsize() == frame_dim.group_dim &&
+          ch.plane.ysize() == frame_dim.group_dim) {
+        if (slot >= pool_planes.size()) {
+          pool_planes.resize(slot + 1);
+        }
+        pool_planes[slot] = std::move(ch.plane);
+        slot++;
+      }
+    }
+  });
   // Return early if there's nothing to decode. Otherwise there might be
   // problems later (in ModularImageToDecodedRect).
   if (gi.channel.empty()) {
@@ -406,9 +1163,89 @@ Status ModularFrameDecoder::DecodeGroup(
   }
   // Undo global transforms that have been pushed to the group level
   if (!use_full_image) {
+    const Rect dst_rect = rect.Crop(Rect(0, 0, frame_dim.xsize, frame_dim.ysize));
+    const bool use_direct = (did_direct_output != nullptr) &&
+                            CanDirectGroupOutput(frame_header, dec_state);
+    if (use_direct) {
+      const auto* metadata = frame_header.nonserialized_metadata;
+      const bool is_gray = metadata->m.color_encoding.IsGray();
+      const bool has_alpha = metadata->m.HasAlpha();
+      const ImageOutput& out = dec_state->main_output;
+      const size_t out_nc = out.format.num_channels;
+      const bool is_u8 = (out.format.data_type == JXL_TYPE_UINT8);
+      const bool swap_endian = SwapEndianness(out.format.endianness);
+      // Fast fused YCoCg -> output buffer (most common fast-lossless RGB/RGBA).
+      if (global_transform.size() == 1 &&
+          global_transform[0].id == TransformId::kRCT &&
+          global_transform[0].begin_c == 0 &&
+          global_transform[0].rct_type == 6 && !is_gray &&
+          gi.channel.size() >= 3) {
+        const size_t gx = std::min(dst_rect.xsize(), gi.channel[0].w);
+        const size_t gy = std::min(dst_rect.ysize(), gi.channel[0].h);
+        const bool use_alpha =
+            has_alpha && out_nc == 4 && gi.channel.size() >= 4;
+        const size_t elem_size = is_u8 ? 1u : 2u;
+        uint8_t* const base_out =
+            reinterpret_cast<uint8_t*>(out.buffer) +
+            dst_rect.y0() * out.stride + dst_rect.x0() * out_nc * elem_size;
+        for (size_t y = 0; y < gy; y++) {
+          const pixel_type* y_row = gi.channel[0].Row(y);
+          const pixel_type* co_row = gi.channel[1].Row(y);
+          const pixel_type* cg_row = gi.channel[2].Row(y);
+          const pixel_type* a_row = use_alpha ? gi.channel[3].Row(y) : nullptr;
+          if (is_u8) {
+            HWY_DYNAMIC_DISPATCH(FusedInvYCoCgRowU8)
+            (gx, y_row, co_row, cg_row, a_row, out_nc,
+             base_out + y * out.stride);
+          } else {
+            HWY_DYNAMIC_DISPATCH(FusedInvYCoCgRowU16)
+            (gx, y_row, co_row, cg_row, a_row, out_nc, swap_endian,
+             reinterpret_cast<uint16_t*>(base_out + y * out.stride));
+          }
+        }
+        *did_direct_output = true;
+        return true;
+      }
+      // Fast group-level no-delta Palette -> output buffer.
+      if (global_transform.size() == 1 &&
+          global_transform[0].id == TransformId::kPalette &&
+          global_palette_.xsize() > 0 && gi.channel.size() >= 1) {
+        const uint32_t color_nc = is_gray ? 1u : 3u;
+        if (global_palette_num_c_ == color_nc ||
+            (has_alpha && global_palette_num_c_ == color_nc + 1u)) {
+          JXL_RETURN_IF_ERROR(DirectPaletteToOutput(
+              frame_header, gi, global_palette_, global_palette_num_c_,
+              dst_rect, dec_state));
+          *did_direct_output = true;
+          return true;
+        }
+        JXL_RETURN_IF_ERROR(ApplyGroupPalette(gi, global_palette_,
+                                              global_palette_num_c_,
+                                              memory_manager_));
+        JXL_RETURN_IF_ERROR(
+            DirectImageToOutput(frame_header, gi, dst_rect, dec_state, nullptr));
+        *did_direct_output = true;
+        return true;
+      }
+      // Empty transform or other RCT type.
+      for (const auto& t : global_transform) {
+        JXL_RETURN_IF_ERROR(t.Inverse(gi, global_header.wp_header));
+      }
+      JXL_RETURN_IF_ERROR(
+          DirectImageToOutput(frame_header, gi, dst_rect, dec_state, nullptr));
+      *did_direct_output = true;
+      return true;
+    }
+
     JXL_ENSURE(render_pipeline_input);
     for (const auto& t : global_transform) {
-      JXL_RETURN_IF_ERROR(t.Inverse(gi, global_header.wp_header));
+      if (t.id == TransformId::kPalette && global_palette_.xsize() > 0) {
+        JXL_RETURN_IF_ERROR(ApplyGroupPalette(gi, global_palette_,
+                                              global_palette_num_c_,
+                                              memory_manager_));
+      } else {
+        JXL_RETURN_IF_ERROR(t.Inverse(gi, global_header.wp_header));
+      }
     }
     JXL_RETURN_IF_ERROR(ModularImageToDecodedRect(
         frame_header, gi, dec_state, nullptr, *render_pipeline_input,
@@ -614,7 +1451,7 @@ Status ModularFrameDecoder::ModularImageToDecodedRect(
               modular_rect.y0() >> ch_in.vshift,
               DivCeil(modular_rect.xsize(), 1 << ch_in.hshift),
               DivCeil(modular_rect.ysize(), 1 << ch_in.vshift));
-      mr = mr.Crop(ch_in.plane);
+      mr = mr.Crop(Rect(0, 0, ch_in.w, ch_in.h));
       size_t xsize_shifted = r.xsize();
       size_t ysize_shifted = r.ysize();
       if (r.ysize() != mr.ysize() || r.xsize() != mr.xsize()) {
@@ -720,7 +1557,7 @@ Status ModularFrameDecoder::ModularImageToDecodedRect(
             modular_rect.y0() >> ch_in.vshift,
             DivCeil(modular_rect.xsize(), 1 << ch_in.hshift),
             DivCeil(modular_rect.ysize(), 1 << ch_in.vshift));
-    mr = mr.Crop(ch_in.plane);
+    mr = mr.Crop(Rect(0, 0, ch_in.w, ch_in.h));
     if (r.ysize() != mr.ysize() || r.xsize() != mr.xsize()) {
       return JXL_FAILURE("Dimension mismatch: trying to fit a %" PRIuS
                          "x%" PRIuS
@@ -772,6 +1609,25 @@ Status ModularFrameDecoder::FinalizeDecoding(const FrameHeader& frame_header,
   gi.undo_transforms(global_header.wp_header, pool);
   JXL_ENSURE(global_transform.empty());
   if (gi.error) return JXL_FAILURE("Undoing transforms failed");
+
+  if (dec_state->direct_modular_int_output && do_color) {
+    const auto* metadata = frame_header.nonserialized_metadata;
+    const size_t req_chans =
+        (metadata->m.color_encoding.IsGray() ? 1 : 3) +
+        (metadata->m.HasAlpha() ? 1 : 0);
+    bool direct_ok = gi.channel.size() >= req_chans &&
+                     gi.w == dec_state->width && gi.h == dec_state->height;
+    for (size_t c = 0; c < req_chans && direct_ok; c++) {
+      if (gi.channel[c].w != gi.w || gi.channel[c].h != gi.h ||
+          gi.channel[c].hshift != 0 || gi.channel[c].vshift != 0) {
+        direct_ok = false;
+      }
+    }
+    if (direct_ok) {
+      return DirectImageToOutput(frame_header, gi, Rect(0, 0, gi.w, gi.h),
+                                 dec_state, pool);
+    }
+  }
 
   for (size_t i = 0; i < dec_state->shared->frame_dim.num_groups; i++) {
     dec_state->render_pipeline->ClearDone(i);
