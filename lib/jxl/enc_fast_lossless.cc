@@ -414,7 +414,7 @@ struct PrefixCode {
   uint64_t lz77_cache_bits[kLZ77CacheSize] = {};
   uint8_t lz77_cache_nbits[kLZ77CacheSize] = {};
 
-  size_t numraw;
+  size_t numraw = 0;
 
   static uint16_t BitReverse(size_t nbits, uint16_t bits) {
     constexpr uint16_t kNibbleLookup[16] = {
@@ -3248,7 +3248,8 @@ constexpr uint8_t MoreThan14Bits::kMaxRawLength[];
 
 bool PrepareDCGlobalCommon(bool is_single_group, size_t width, size_t height,
                            size_t max_encoded_bits_per_sample,
-                           const PrefixCode code[4], BitWriter* output) {
+                           const PrefixCode code[4], uint8_t used_mask,
+                           BitWriter* output) {
   size_t num_samples = is_single_group ? (width * height) : 0;
   if (!output->Allocate(100000 + num_samples * max_encoded_bits_per_sample)) {
     return false;
@@ -3306,11 +3307,16 @@ bool PrepareDCGlobalCommon(bool is_single_group, size_t width, size_t height,
 
   // Distance alphabet size:
   output->Write(5, 0b00001);  // 2: just need 1 for RLE (i.e. distance 1)
-  // Symbol + LZ77 alphabet size:
+  // Symbol + LZ77 alphabet size (ISO/IEC 18181-1 C.2.1 & C.2.4: alphabet_size=1
+  // encodes 1 bit '0' and 0 histogram bits for unused channels).
   for (size_t i = 0; i < 4; i++) {
-    output->Write(1, 1);    // > 1
-    output->Write(4, 8);    // <= 512
-    output->Write(8, 256);  // == 512
+    if (used_mask & (1u << i)) {
+      output->Write(1, 1);  // > 1
+      output->Write(4, 8);  // n = 8
+      output->Write(8, 0);  // count = 1 + (1 << 8) + 0 = 257 (224 + 33)
+    } else {
+      output->Write(1, 0);  // alphabet_size == 1 (unused channel)
+    }
   }
 
   // Distance histogram:
@@ -3320,7 +3326,9 @@ bool PrepareDCGlobalCommon(bool is_single_group, size_t width, size_t height,
 
   // Symbol + lz77 histogram:
   for (size_t i = 0; i < 4; i++) {
-    code[i].WriteTo(output);
+    if (used_mask & (1u << i)) {
+      code[i].WriteTo(output);
+    }
   }
 
   // Group header for global modular image.
@@ -3331,9 +3339,11 @@ bool PrepareDCGlobalCommon(bool is_single_group, size_t width, size_t height,
 
 bool PrepareDCGlobal(bool is_single_group, size_t width, size_t height,
                      size_t max_encoded_bits_per_sample, size_t nb_chans,
-                     const PrefixCode code[4], BitWriter* output) {
+                     const PrefixCode code[4], uint8_t used_mask,
+                     BitWriter* output) {
   if (!PrepareDCGlobalCommon(is_single_group, width, height,
-                             max_encoded_bits_per_sample, code, output)) {
+                             max_encoded_bits_per_sample, code, used_mask,
+                             output)) {
     return false;
   }
   if (nb_chans > 2) {
@@ -4050,11 +4060,12 @@ void CollectSamples(const unsigned char* rgba, size_t x0, size_t y0, size_t xs,
 
 bool PrepareDCGlobalPalette(bool is_single_group, size_t width, size_t height,
                             size_t max_encoded_bits_per_sample, size_t nb_chans,
-                            const PrefixCode code[4],
+                            const PrefixCode code[4], uint8_t used_mask,
                             const std::vector<uint32_t>& palette,
                             size_t pcolors, BitWriter* output) {
   if (!PrepareDCGlobalCommon(is_single_group, width, height,
-                             max_encoded_bits_per_sample, code, output)) {
+                             max_encoded_bits_per_sample, code, used_mask,
+                             output)) {
     return false;
   }
   output->Write(2, 0b01);     // 1 transform
@@ -4364,6 +4375,9 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
         size_t y0 = yg * 256;
         size_t ys = std::min<size_t>(height - y0, 256);
         size_t num_rows = 2 * effort * ys / 256;
+        if (onegroup && ys > 4) {
+          num_rows = std::min(ys - 1, std::max<size_t>(num_rows, 16));
+        }
         if (!sample_rows_into(xg, yg, num_rows, raw_counts, lz77_counts)) {
           return nullptr;
         }
@@ -4385,7 +4399,7 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
       5,    1,   1,    1,    1,    1,   1,   1,   1};
 
   bool doing_ycocg = nb_chans > 2 && collided;
-  bool large_palette = !collided || pcolors >= 256;
+  bool large_palette = !collided && pcolors >= 256;
   for (size_t i = bitdepth.NumSymbols(doing_ycocg || large_palette);
        i < kNumRawSymbols; i++) {
     base_raw_counts[i] = 0;
@@ -4419,10 +4433,17 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     }
   }
 
+  const uint8_t used_mask =
+      collided ? static_cast<uint8_t>((1u << nb_chans) - 1u)
+               : static_cast<uint8_t>(onegroup ? 0b0011u : 0b0001u);
+
   JxlFastLosslessFrameState* frame_state = new JxlFastLosslessFrameState();
   if (!frame_state) return nullptr;
   for (size_t i = 0; i < 4; i++) {
-    frame_state->hcode[i] = PrefixCode(bitdepth, raw_counts[i], lz77_counts[i]);
+    if (used_mask & (1u << i)) {
+      frame_state->hcode[i] =
+          PrefixCode(bitdepth, raw_counts[i], lz77_counts[i]);
+    }
   }
 
   size_t num_dc_groups = num_dc_groups_x * num_dc_groups_y;
@@ -4447,14 +4468,15 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   if (collided) {
     if (!PrepareDCGlobal(onegroup, width, height,
                          bitdepth.MaxEncodedBitsPerSample(), nb_chans,
-                         frame_state->hcode, &frame_state->group_data[0][0])) {
+                         frame_state->hcode, used_mask,
+                         &frame_state->group_data[0][0])) {
       delete frame_state;
       return nullptr;
     }
   } else {
     if (!PrepareDCGlobalPalette(onegroup, width, height,
                                 bitdepth.MaxEncodedBitsPerSample(), nb_chans,
-                                frame_state->hcode, palette, pcolors,
+                                frame_state->hcode, used_mask, palette, pcolors,
                                 &frame_state->group_data[0][0])) {
       delete frame_state;
       return nullptr;
