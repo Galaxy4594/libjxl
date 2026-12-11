@@ -593,11 +593,13 @@ int main(int argc, const char* argv[]) {
       accepts_cmyk = encoder->AcceptsCmyk();
     }
     if (filename_out.empty()) {
-      // Decoding to pixels only, fill in float pixel formats
+      // Decoding to pixels only; allow integer and float native-endian formats
+      // so SelectFormat picks the smallest format matching the image bit depth.
       for (const uint32_t num_channels : {1, 2, 3, 4}) {
-        for (JxlEndianness endianness : {JXL_BIG_ENDIAN, JXL_LITTLE_ENDIAN}) {
+        for (JxlDataType data_type : {JXL_TYPE_UINT8, JXL_TYPE_UINT16,
+                                      JXL_TYPE_FLOAT16, JXL_TYPE_FLOAT}) {
           accepted_formats.push_back(JxlPixelFormat{
-              num_channels, JXL_TYPE_FLOAT, endianness, /*align=*/0});
+              num_channels, data_type, JXL_NATIVE_ENDIAN, /*align=*/0});
         }
       }
     }

@@ -361,6 +361,10 @@ bool MultiBlockTransformCrossesVerticalBoundary(
   return false;
 }
 
+// ProcessRectACS operates on at most 8x8 blocks (64x64 pixels).
+constexpr size_t kMaxACSEvalDim = kColorTileDim;
+constexpr size_t kMaxACSEvalArea = kMaxACSEvalDim * kMaxACSEvalDim;
+
 Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
                        size_t y, const ACSConfig& config,
                        const float* JXL_RESTRICT cmap_factors, float* block,
@@ -368,8 +372,9 @@ Status EstimateEntropy(const AcStrategy& acs, float entropy_mul, size_t x,
                        float& entropy) {
   entropy = 0.0f;
   float* mem = full_scratch_space;
-  float* scratch_space = full_scratch_space + AcStrategy::kMaxCoeffArea;
+  float* scratch_space = full_scratch_space + kMaxACSEvalArea;
   const size_t size = (1 << acs.log2_covered_blocks()) * kDCTBlockSize;
+  JXL_DASSERT(size <= kMaxACSEvalArea);
 
   // Apply transform.
   for (size_t c = 0; c < 3; c++) {
@@ -840,7 +845,7 @@ Status ProcessRectACS(const CompressParams& cparams, const ACSConfig& config,
   // integral transforms cross these boundaries leads to
   // additional complications.
   const float butteraugli_target = cparams.butteraugli_distance;
-  float* JXL_RESTRICT scratch_space = block + 3 * AcStrategy::kMaxCoeffArea;
+  float* JXL_RESTRICT scratch_space = block + 3 * kMaxACSEvalArea;
   size_t bx = rect.x0();
   size_t by = rect.y0();
   JXL_ENSURE(rect.xsize() <= 8);
@@ -1125,14 +1130,16 @@ Status AcStrategyHeuristics::Init(const Image3F& src, const Rect& rect_in,
 }
 
 Status AcStrategyHeuristics::PrepareForThreads(std::size_t num_threads) {
+  if (cparams.speed_tier >= SpeedTier::kCheetah) {
+    return true;
+  }
+  constexpr size_t kMaxACSEvalDim = kColorTileDim;
+  constexpr size_t kMaxACSEvalArea = kMaxACSEvalDim * kMaxACSEvalDim;
   const size_t dct_scratch_size =
-      3 * (MaxVectorSize() / sizeof(float)) * AcStrategy::kMaxBlockDim;
-  mem_per_thread = 6 * AcStrategy::kMaxCoeffArea + dct_scratch_size;
+      3 * (MaxVectorSize() / sizeof(float)) * kMaxACSEvalDim;
+  mem_per_thread = 6 * kMaxACSEvalArea + dct_scratch_size;
   size_t mem_bytes = num_threads * mem_per_thread * sizeof(float);
   JXL_ASSIGN_OR_RETURN(mem, AlignedMemory::Create(memory_manager, mem_bytes));
-  qmem_per_thread = AcStrategy::kMaxCoeffArea;
-  size_t qmem_bytes = num_threads * qmem_per_thread * sizeof(uint32_t);
-  JXL_ASSIGN_OR_RETURN(qmem, AlignedMemory::Create(memory_manager, qmem_bytes));
   return true;
 }
 
@@ -1147,8 +1154,7 @@ Status AcStrategyHeuristics::ProcessRect(const Rect& rect,
   }
   return HWY_DYNAMIC_DISPATCH(ProcessRectACS)(
       cparams, config, rect, cmap,
-      mem.address<float>() + thread * mem_per_thread,
-      qmem.address<uint32_t>() + thread * qmem_per_thread, ac_strategy);
+      mem.address<float>() + thread * mem_per_thread, nullptr, ac_strategy);
 }
 
 Status AcStrategyHeuristics::Finalize(const FrameDimensions& frame_dim,

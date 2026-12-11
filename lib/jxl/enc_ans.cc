@@ -783,115 +783,163 @@ Status EntropyEncodingData::ChooseUintConfigs(
   }
 
   size_t num_histo = clustered_histograms.size();
-  std::vector<uint8_t> is_valid(num_histo);
   std::vector<size_t> histo_volume(2 * num_histo);
-  std::vector<size_t> histo_offset(2 * num_histo + 1);
   std::vector<uint32_t> max_value_per_histo(2 * num_histo);
 
   // TODO(veluca): do not ignore lz77 commands.
 
   for (const auto& stream : tokens) {
     for (const auto& token : stream) {
-      size_t histo = context_map[token.context];
-      histo_volume[histo + (token.is_lz77_length ? num_histo : 0)]++;
-    }
-  }
-  size_t max_histo_volume = 0;
-  for (size_t h = 0; h < 2 * num_histo; ++h) {
-    max_histo_volume = std::max(max_histo_volume, histo_volume[h]);
-    histo_offset[h + 1] = histo_offset[h] + histo_volume[h];
-  }
-
-  const size_t max_vec_size = MaxVectorSize();
-  std::vector<uint32_t> transposed(histo_offset[num_histo * 2] + max_vec_size);
-  {
-    std::vector<size_t> next_offset = histo_offset;  // copy
-    for (const auto& stream : tokens) {
-      for (const auto& token : stream) {
-        size_t histo =
-            context_map[token.context] + (token.is_lz77_length ? num_histo : 0);
-        transposed[next_offset[histo]++] = token.value;
+      size_t histo =
+          context_map[token.context] + (token.is_lz77_length ? num_histo : 0);
+      histo_volume[histo]++;
+      if (token.value > max_value_per_histo[histo]) {
+        max_value_per_histo[histo] = token.value;
       }
     }
-  }
-  for (size_t h = 0; h < 2 * num_histo; ++h) {
-    max_value_per_histo[h] =
-        MaxValue(transposed.data() + histo_offset[h], histo_volume[h]);
-  }
-  uint32_t max_lz77 = 0;
-  for (size_t h = num_histo; h < 2 * num_histo; ++h) {
-    max_lz77 = std::max(max_lz77, MaxValue(transposed.data() + histo_offset[h],
-                                           histo_volume[h]));
   }
 
   // Wider histograms are assigned max cost in PopulationCost anyway
   // and therefore will not be used
   size_t max_alpha = ANS_MAX_ALPHABET_SIZE;
 
+  const size_t max_vec_size = MaxVectorSize();
+  constexpr size_t kStageSize = 256;
+  const size_t stage_stride = kStageSize + max_vec_size;
   JXL_ASSIGN_OR_RETURN(
       AlignedMemory tmp,
-      AlignedMemory::Create(memory_manager, (max_histo_volume + max_vec_size) *
-                                                sizeof(uint32_t)));
-  for (size_t h = 0; h < num_histo; h++) {
-    float best_cost = std::numeric_limits<float>::max();
-    for (HybridUintConfig cfg : configs) {
-      uint32_t max_v = max_value_per_histo[h];
-      size_t capacity;
-      {
+      AlignedMemory::Create(memory_manager,
+                            (kStageSize + max_vec_size) * sizeof(uint32_t)));
+  std::vector<uint32_t> stage(num_histo * stage_stride, 0);
+  std::vector<size_t> stage_len(num_histo, 0);
+  std::vector<float> best_cost(num_histo, std::numeric_limits<float>::max());
+
+  constexpr size_t kBatchSize = 4;
+  for (size_t c0 = 0; c0 < configs.size(); c0 += kBatchSize) {
+    const size_t batch_len = std::min(kBatchSize, configs.size() - c0);
+    std::vector<Histogram> batch_histos(num_histo * batch_len);
+    std::vector<size_t> batch_extra_bits(num_histo * batch_len, 0);
+    std::vector<uint8_t> batch_valid(num_histo * batch_len, 0);
+    bool any_valid = false;
+    for (size_t h = 0; h < num_histo; ++h) {
+      const uint32_t max_v = max_value_per_histo[h];
+      for (size_t b = 0; b < batch_len; ++b) {
+        const HybridUintConfig cfg = configs[c0 + b];
         uint32_t tok, nbits, bits;
         cfg.Encode(max_v, &tok, &nbits, &bits);
         tok |= cfg.LsbMask();
         if (tok >= max_alpha || (lz77.enabled && tok >= lz77.min_symbol)) {
           continue;  // Not valid config for this context
         }
-        capacity = tok + 1;
+        batch_valid[h * batch_len + b] = 1;
+        batch_histos[h * batch_len + b].EnsureCapacity(tok + 1);
+        any_valid = true;
       }
+    }
+    if (!any_valid) continue;
 
-      Histogram histo;
-      histo.EnsureCapacity(capacity);
-      size_t len = histo_volume[h];
-      uint32_t* data = transposed.data() + histo_offset[h];
-      size_t extra_bits = EstimateTokenCost(data, len, cfg, tmp);
+    std::fill(stage_len.begin(), stage_len.end(), 0);
+    const auto flush_stage = [&](size_t h) {
+      const size_t len = stage_len[h];
+      if (len == 0) return;
+      uint32_t* data = stage.data() + h * stage_stride;
       uint32_t* tmp_tokens = tmp.address<uint32_t>();
-      for (size_t i = 0; i < len; ++i) {
-        histo.FastAdd(tmp_tokens[i]);
+      for (size_t b = 0; b < batch_len; ++b) {
+        const size_t idx = h * batch_len + b;
+        if (!batch_valid[idx]) continue;
+        batch_extra_bits[idx] +=
+            EstimateTokenCost(data, len, configs[c0 + b], tmp);
+        Histogram& histo = batch_histos[idx];
+        for (size_t i = 0; i < len; ++i) {
+          histo.FastAdd(tmp_tokens[i]);
+        }
       }
-      histo.Condition();
-      JXL_ASSIGN_OR_RETURN(float cost, histo.ANSPopulationCost());
-      cost += extra_bits;
-      // Add signaling cost of the hybriduintconfig itself.
-      cost += CeilLog2Nonzero(cfg.split_exponent + 1);
-      cost += CeilLog2Nonzero(cfg.split_exponent - cfg.msb_in_token + 1);
-      if (cost < best_cost) {
-        uint_config[h] = cfg;
-        best_cost = cost;
-        clustered_histograms[h].swap(histo);
+      stage_len[h] = 0;
+    };
+
+    for (const auto& stream : tokens) {
+      for (const auto& token : stream) {
+        if (token.is_lz77_length) continue;
+        const size_t h = context_map[token.context];
+        const size_t pos = stage_len[h]++;
+        stage[h * stage_stride + pos] = token.value;
+        if (pos + 1 == kStageSize) {
+          flush_stage(h);
+        }
+      }
+    }
+    for (size_t h = 0; h < num_histo; ++h) {
+      flush_stage(h);
+    }
+
+    for (size_t h = 0; h < num_histo; ++h) {
+      for (size_t b = 0; b < batch_len; ++b) {
+        const size_t idx = h * batch_len + b;
+        if (!batch_valid[idx]) continue;
+        const HybridUintConfig cfg = configs[c0 + b];
+        Histogram& histo = batch_histos[idx];
+        histo.Condition();
+        JXL_ASSIGN_OR_RETURN(float cost, histo.ANSPopulationCost());
+        cost += batch_extra_bits[idx];
+        // Add signaling cost of the hybriduintconfig itself.
+        cost += CeilLog2Nonzero(cfg.split_exponent + 1);
+        cost += CeilLog2Nonzero(cfg.split_exponent - cfg.msb_in_token + 1);
+        if (cost < best_cost[h]) {
+          uint_config[h] = cfg;
+          best_cost[h] = cost;
+          clustered_histograms[h].swap(histo);
+        }
       }
     }
   }
 
-  size_t max_tok = 0;
+  bool any_lz77_len = false;
   for (size_t h = 0; h < num_histo; ++h) {
-    Histogram& histo = clustered_histograms[h];
-    max_tok = std::max(max_tok, histo.MaxSymbol());
-    size_t len = histo_volume[num_histo + h];
-    if (len == 0) continue;  // E.g. when lz77 not enabled
+    if (histo_volume[num_histo + h] == 0) continue;
+    any_lz77_len = true;
     size_t max_histo_tok = max_value_per_histo[num_histo + h];
     uint32_t tok, nbits, bits;
     lz77.length_uint_config.Encode(max_histo_tok, &tok, &nbits, &bits);
     tok |= lz77.length_uint_config.LsbMask();
     tok += lz77.min_symbol;
-    histo.EnsureCapacity(tok + 1);
-    uint32_t* data = transposed.data() + histo_offset[num_histo + h];
-    uint32_t unused =
-        EstimateTokenCost(data, len, lz77.length_uint_config, tmp);
-    (void)unused;
-    uint32_t* tmp_tokens = tmp.address<uint32_t>();
-    for (size_t i = 0; i < len; ++i) {
-      histo.FastAdd(tmp_tokens[i] + lz77.min_symbol);
+    clustered_histograms[h].EnsureCapacity(tok + 1);
+  }
+  if (any_lz77_len) {
+    std::fill(stage_len.begin(), stage_len.end(), 0);
+    const auto flush_lz77 = [&](size_t h) {
+      const size_t len = stage_len[h];
+      if (len == 0) return;
+      uint32_t* data = stage.data() + h * stage_stride;
+      uint32_t unused =
+          EstimateTokenCost(data, len, lz77.length_uint_config, tmp);
+      (void)unused;
+      uint32_t* tmp_tokens = tmp.address<uint32_t>();
+      Histogram& histo = clustered_histograms[h];
+      for (size_t i = 0; i < len; ++i) {
+        histo.FastAdd(tmp_tokens[i] + lz77.min_symbol);
+      }
+      stage_len[h] = 0;
+    };
+    for (const auto& stream : tokens) {
+      for (const auto& token : stream) {
+        if (!token.is_lz77_length) continue;
+        const size_t h = context_map[token.context];
+        const size_t pos = stage_len[h]++;
+        stage[h * stage_stride + pos] = token.value;
+        if (pos + 1 == kStageSize) {
+          flush_lz77(h);
+        }
+      }
     }
-    histo.Condition();
-    max_tok = std::max(max_tok, histo.MaxSymbol());
+    for (size_t h = 0; h < num_histo; ++h) {
+      if (histo_volume[num_histo + h] == 0) continue;
+      flush_lz77(h);
+      clustered_histograms[h].Condition();
+    }
+  }
+  size_t max_tok = 0;
+  for (size_t h = 0; h < num_histo; ++h) {
+    max_tok = std::max(max_tok, clustered_histograms[h].MaxSymbol());
   }
 
   // `log_alpha_size - 5` is encoded in the header, so min is 5.
@@ -1088,9 +1136,9 @@ StatusOr<size_t> BuildAndEncodeHistograms(
   // if (params.initialize_global_state) codes->lz77.enabled = false;
   codes->lz77.nonserialized_distance_context = num_contexts;
   codes->lz77.min_symbol = params.force_huffman ? 512 : 224;
-  std::vector<std::vector<Token>> tokens_lz77 =
-      ApplyLZ77(params, num_contexts, tokens, codes->lz77);
-  if (!tokens_lz77.empty()) codes->lz77.enabled = true;
+  if (ApplyLZ77(params, num_contexts, tokens, codes->lz77)) {
+    codes->lz77.enabled = true;
+  }
   if (ans_fuzzer_friendly_) {
     codes->lz77.length_uint_config = HybridUintConfig(10, 0, 0);
     codes->lz77.min_symbol = 2048;
@@ -1119,8 +1167,6 @@ StatusOr<size_t> BuildAndEncodeHistograms(
         cost += size_writer.size;
       }
       num_contexts += 1;
-      JXL_DASSERT(!tokens_lz77.empty());
-      tokens = std::move(tokens_lz77);
     }
     size_t total_tokens = 0;
     // Build histograms.
@@ -1261,8 +1307,8 @@ size_t WriteTokens(const std::vector<Token>& tokens,
   }
   std::vector<uint64_t> out;
   std::vector<uint8_t> out_nbits;
-  out.reserve(tokens.size());
-  out_nbits.reserve(tokens.size());
+  out.reserve(tokens.size() / 4 + 16);
+  out_nbits.reserve(tokens.size() / 4 + 16);
   uint64_t allbits = 0;
   size_t numallbits = 0;
   // Writes in *reversed* order.
@@ -1324,6 +1370,76 @@ size_t WriteTokens(const std::vector<Token>& tokens,
 Status WriteTokens(const std::vector<Token>& tokens,
                    const EntropyEncodingData& codes, size_t context_offset,
                    BitWriter* writer, LayerType layer, AuxOut* aux_out) {
+  if (!codes.use_prefix_code) {
+    // Encode ANS into reversed chunks first so we know the exact bit count and
+    // avoid massively over-allocating `writer` (46 bits/token + 16 KiB).
+    size_t num_extra_bits = 0;
+    std::vector<uint64_t> out;
+    std::vector<uint8_t> out_nbits;
+    out.reserve(tokens.size() / 4 + 16);
+    out_nbits.reserve(tokens.size() / 4 + 16);
+    uint64_t allbits = 0;
+    size_t numallbits = 0;
+    size_t total_bits = 32;
+    auto addbits = [&](size_t bits, size_t nbits) {
+      if (JXL_UNLIKELY(nbits)) {
+        JXL_DASSERT(bits >> nbits == 0);
+        if (JXL_UNLIKELY(numallbits + nbits > BitWriter::kMaxBitsPerCall)) {
+          out.push_back(allbits);
+          out_nbits.push_back(numallbits);
+          total_bits += numallbits;
+          numallbits = allbits = 0;
+        }
+        allbits <<= nbits;
+        allbits |= bits;
+        numallbits += nbits;
+      }
+    };
+    const int end = tokens.size();
+    ANSCoder ans;
+    if (codes.lz77.enabled || codes.context_map.size() > 1) {
+      for (int i = end - 1; i >= 0; --i) {
+        const Token token = tokens[i];
+        const uint8_t histo = codes.context_map[context_offset + token.context];
+        uint32_t tok, nbits, bits;
+        (token.is_lz77_length ? codes.lz77.length_uint_config
+                              : codes.uint_config[histo])
+            .Encode(tokens[i].value, &tok, &nbits, &bits);
+        tok += token.is_lz77_length ? codes.lz77.min_symbol : 0;
+        const ANSEncSymbolInfo& info = codes.encoding_info[histo][tok];
+        JXL_DASSERT(info.freq_ > 0);
+        addbits(bits, nbits);
+        num_extra_bits += nbits;
+        uint8_t ans_nbits = 0;
+        uint32_t ans_bits = ans.PutSymbol(info, &ans_nbits);
+        addbits(ans_bits, ans_nbits);
+      }
+    } else {
+      for (int i = end - 1; i >= 0; --i) {
+        uint32_t tok, nbits, bits;
+        codes.uint_config[0].Encode(tokens[i].value, &tok, &nbits, &bits);
+        const ANSEncSymbolInfo& info = codes.encoding_info[0][tok];
+        addbits(bits, nbits);
+        num_extra_bits += nbits;
+        uint8_t ans_nbits = 0;
+        uint32_t ans_bits = ans.PutSymbol(info, &ans_nbits);
+        addbits(ans_bits, ans_nbits);
+      }
+    }
+    const uint32_t state = ans.GetState();
+    total_bits += numallbits;
+    return writer->WithMaxBits(total_bits, layer, aux_out, [&] {
+      writer->Write(32, state);
+      writer->Write(numallbits, allbits);
+      for (int i = out.size(); i > 0; --i) {
+        writer->Write(out_nbits[i - 1], out[i - 1]);
+      }
+      if (aux_out != nullptr) {
+        aux_out->layer(layer).extra_bits += num_extra_bits;
+      }
+      return true;
+    });
+  }
   // Theoretically, we could have 15 prefix code bits + 31 extra bits.
   return writer->WithMaxBits(
       46 * tokens.size() + 32 * 1024 * 4, layer, aux_out, [&] {

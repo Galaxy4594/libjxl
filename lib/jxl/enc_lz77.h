@@ -15,12 +15,10 @@
 
 namespace jxl {
 
-// Returns a vector of token streams with the LZ77 compression applied
-// in accordance with parameters sent. If compression is not beneficial,
-// returns an empty vector.
-std::vector<std::vector<Token>> ApplyLZ77(
-    const HistogramParams& params, size_t num_contexts,
-    const std::vector<std::vector<Token>>& tokens, const LZ77Params& lz77);
+// Applies LZ77 compression to `tokens` in-place when beneficial.
+// Returns true if LZ77 compression was applied, false otherwise.
+bool ApplyLZ77(const HistogramParams& params, size_t num_contexts,
+               std::vector<std::vector<Token>>& tokens, const LZ77Params& lz77);
 
 }  // namespace jxl
 

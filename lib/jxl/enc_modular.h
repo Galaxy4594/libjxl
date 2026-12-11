@@ -45,7 +45,7 @@ class ModularFrameEncoder {
       const CompressParams& cparams_orig, bool streaming_mode);
   Status ComputeEncodingData(
       const FrameHeader& frame_header, const ImageMetadata& metadata,
-      Image3F* JXL_RESTRICT color, const std::vector<ImageF>& extra_channels,
+      Image3F* JXL_RESTRICT color, std::vector<ImageF>* extra_channels,
       const Rect& group_rect, const FrameDimensions& patch_dim,
       const Rect& frame_area_rect, PassesEncoderState* JXL_RESTRICT enc_state,
       const JxlCmsInterface& cms, ThreadPool* pool, AuxOut* aux_out,

@@ -21,7 +21,9 @@ namespace extras {
 Status SelectFormat(const std::vector<JxlPixelFormat>& accepted_formats,
                     const JxlBasicInfo& basic_info, JxlPixelFormat* format) {
   const size_t original_bit_depth = basic_info.bits_per_sample;
+  const bool original_is_float = basic_info.exponent_bits_per_sample != 0;
   size_t current_bit_depth = 0;
+  bool current_is_float = false;
   for (bool drop_alpha : {false, true}) {
     if (drop_alpha && basic_info.alpha_bits == 0) continue;
     for (bool promote_gray : {false, true}) {
@@ -35,15 +37,25 @@ Status SelectFormat(const std::vector<JxlPixelFormat>& accepted_formats,
         JXL_RETURN_IF_ERROR(PackedImage::ValidateDataType(candidate.data_type));
         const size_t candidate_bit_depth =
             PackedImage::BitsPerChannel(candidate.data_type);
+        const bool candidate_is_float =
+            candidate.data_type == JXL_TYPE_FLOAT ||
+            candidate.data_type == JXL_TYPE_FLOAT16;
         if (
             // Candidate bit depth is less than what we have and still enough
             (original_bit_depth <= candidate_bit_depth &&
              candidate_bit_depth < current_bit_depth) ||
             // Or larger than the too-small bit depth we currently have
             (current_bit_depth < candidate_bit_depth &&
-             current_bit_depth < original_bit_depth)) {
+             current_bit_depth < original_bit_depth) ||
+            // Or same bit depth but better float/integer match (e.g. FLOAT16 vs
+            // UINT16)
+            (current_bit_depth != 0 &&
+             candidate_bit_depth == current_bit_depth &&
+             candidate_is_float == original_is_float &&
+             current_is_float != original_is_float)) {
           *format = candidate;
           current_bit_depth = candidate_bit_depth;
+          current_is_float = candidate_is_float;
         }
       }
     }

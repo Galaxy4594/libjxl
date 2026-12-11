@@ -295,6 +295,18 @@ struct BitWriter {
     }
   }
 
+  void Shrink() {
+    if (data == nullptr) return;
+    // Keep 8 bytes tail padding for 8-byte unaligned loads in
+    // JxlFastLosslessWriteOutput.
+    size_t new_size = bytes_written + 8;
+    uint8_t* shrunk = static_cast<uint8_t*>(realloc(data.get(), new_size));
+    if (shrunk != nullptr) {
+      data.release();
+      data.reset(shrunk);
+    }
+  }
+
   std::unique_ptr<uint8_t[], void (*)(void*)> data = {nullptr, free};
   size_t bytes_written = 0;
   size_t bits_in_buffer = 0;
@@ -959,7 +971,7 @@ size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
       return output - initial_output;
     }
     size_t nbc = frame->nb_chans;
-    const BitWriter& writer =
+    BitWriter& writer =
         cur == 0 ? frame->header
                  : frame->group_data[(cur - 1) / nbc][(cur - 1) % nbc];
     size_t full_byte_count =
@@ -1001,6 +1013,7 @@ size_t JxlFastLosslessWriteOutput(JxlFastLosslessFrameState* frame,
       if (writer.bits_in_buffer) {
         write(writer.bits_in_buffer, writer.buffer);
       }
+      writer.data.reset();
       bw_pos = 0;
       cur++;
       if ((cur - 1) % nbc == 0 && frame->bits_in_buffer != 0) {
@@ -3793,11 +3806,15 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   assert(height != 0);
 
   // Count colors to try palette
-  std::vector<uint32_t> palette(kHashSize);
-  std::vector<int16_t> lookup(kHashSize);
-  lookup[0] = 0;
   int pcolors = 0;
   bool collided = effort < 2 || bitdepth.bitdepth != 8 || !oneshot;
+  std::vector<uint32_t> palette;
+  std::vector<int16_t> lookup;
+  if (!collided) {
+    palette.resize(kHashSize);
+    lookup.resize(kHashSize);
+    lookup[0] = 0;
+  }
   for (size_t y0 = 0; y0 < height && !collided; y0 += 256) {
     size_t ys = std::min<size_t>(height - y0, 256);
     for (size_t x0 = 0; x0 < width && !collided; x0 += 256) {
@@ -3993,7 +4010,9 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   frame_state->big_endian = big_endian;
   frame_state->effort = effort;
   frame_state->collided = collided;
-  frame_state->lookup = lookup;
+  if (!collided) {
+    frame_state->lookup = std::move(lookup);
+  }
 
   frame_state->group_data = std::vector<std::array<BitWriter, 4>>(num_groups);
   frame_state->group_sizes.resize(num_groups);
@@ -4101,6 +4120,11 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
       }
       if (ok) {
         frame_state->group_sizes[group_id] = SectionSize(gd);
+        if (!streaming) {
+          for (BitWriter& bw : gd) {
+            bw.Shrink();
+          }
+        }
       } else {
         has_error = 1;
       }

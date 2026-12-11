@@ -133,7 +133,7 @@ struct TreeSamples {
   std::vector<uint16_t> sample_counts;
   // Quantized static property values
   size_t num_static_props;
-  std::array<std::vector<uint32_t>, kNumStaticProperties> static_props;
+  std::array<std::vector<uint16_t>, kNumStaticProperties> static_props;
   // Property values, quantized to at most 256 distinct values.
   std::vector<std::vector<uint8_t>> props;
   // Decompactification info for `props`.

@@ -690,7 +690,7 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
 
 Status ModularFrameEncoder::ComputeEncodingData(
     const FrameHeader& frame_header, const ImageMetadata& metadata,
-    Image3F* JXL_RESTRICT color, const std::vector<ImageF>& extra_channels,
+    Image3F* JXL_RESTRICT color, std::vector<ImageF>* extra_channels,
     const Rect& group_rect, const FrameDimensions& patch_dim,
     const Rect& frame_area_rect, PassesEncoderState* JXL_RESTRICT enc_state,
     const JxlCmsInterface& cms, ThreadPool* pool, AuxOut* aux_out,
@@ -734,7 +734,8 @@ Status ModularFrameEncoder::ComputeEncodingData(
   }
   if (!do_color) nb_chans = 0;
 
-  nb_chans += extra_channels.size();
+  const size_t num_extra_channels = extra_channels->size();
+  nb_chans += num_extra_channels;
 
   bool fp = metadata.bit_depth.floating_point_sample &&
             cparams_.color_transform != ColorTransform::kXYB;
@@ -831,9 +832,12 @@ Status ModularFrameEncoder::ComputeEncodingData(
     if (metadata.color_encoding.IsGray() &&
         cparams_.color_transform == ColorTransform::kNone)
       c = 1;
+    // Free float color buffer immediately after converting to modular integer
+    // channels so it does not overlap with transforms/groups/tree learning.
+    *color = Image3F();
   }
 
-  for (size_t ec = 0; ec < extra_channels.size(); ec++, c++) {
+  for (size_t ec = 0; ec < num_extra_channels; ec++, c++) {
     const ExtraChannelInfo& eci = metadata.extra_channel_info[ec];
     size_t ecups = frame_header.extra_channel_upsampling[ec];
     JXL_RETURN_IF_ERROR(
@@ -852,7 +856,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
     const auto process_row = [&](const int task, const int thread) -> Status {
       const size_t y = task;
       const float* const JXL_RESTRICT row_in =
-          extra_channels[ec].Row(y + group_rect.y0()) + group_rect.x0();
+          (*extra_channels)[ec].Row(y + group_rect.y0()) + group_rect.x0();
       pixel_type* const JXL_RESTRICT row_out = gi.channel[c].Row(y);
       JXL_RETURN_IF_ERROR(float_to_int(row_in, row_out,
                                        gi.channel[c].plane.xsize(), bits,
@@ -862,6 +866,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
     JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, gi.channel[c].plane.ysize(),
                                   ThreadPool::NoInit, process_row,
                                   "float2int"));
+    (*extra_channels)[ec] = ImageF();
   }
   JXL_ENSURE(c == nb_chans);
 
@@ -996,7 +1001,7 @@ Status ModularFrameEncoder::ComputeEncodingData(
       float dist = cparams_.butteraugli_distance;
       quantizers.push_back(quantizer * powf(dist, 1.2) * bitdepth_correction);
     }
-    for (size_t i = 0; i < extra_channels.size(); i++) {
+    for (size_t i = 0; i < num_extra_channels; i++) {
       int ec_bitdepth =
           metadata.extra_channel_info[i].bit_depth.bits_per_sample;
       pixel_type ec_maxval = ec_bitdepth < 32 ? (1u << ec_bitdepth) - 1 : 0;

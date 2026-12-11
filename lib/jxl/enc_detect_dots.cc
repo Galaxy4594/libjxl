@@ -47,41 +47,30 @@ using hwy::HWY_NAMESPACE::Add;
 using hwy::HWY_NAMESPACE::Mul;
 using hwy::HWY_NAMESPACE::Sub;
 
-StatusOr<ImageF> SumOfSquareDifferences(const Image3F& forig,
-                                        const Image3F& smooth,
-                                        ThreadPool* pool) {
+StatusOr<ImageF> SumOfSquareDifferencesY(const ImageF& forig_y,
+                                         const ImageF& smooth_y,
+                                         ThreadPool* pool) {
   const HWY_FULL(float) d;
-  const auto color_coef0 = Set(d, 0.0f);
   const auto color_coef1 = Set(d, 10.0f);
-  const auto color_coef2 = Set(d, 0.0f);
-  JxlMemoryManager* memory_manager = forig.memory_manager();
+  JxlMemoryManager* memory_manager = forig_y.memory_manager();
 
   JXL_ASSIGN_OR_RETURN(
       ImageF sum_of_squares,
-      ImageF::Create(memory_manager, forig.xsize(), forig.ysize()));
+      ImageF::Create(memory_manager, forig_y.xsize(), forig_y.ysize()));
   const auto process_row = [&](const uint32_t task, size_t thread) -> Status {
     const size_t y = static_cast<size_t>(task);
-    const float* JXL_RESTRICT orig_row0 = forig.Plane(0).ConstRow(y);
-    const float* JXL_RESTRICT orig_row1 = forig.Plane(1).ConstRow(y);
-    const float* JXL_RESTRICT orig_row2 = forig.Plane(2).ConstRow(y);
-    const float* JXL_RESTRICT smooth_row0 = smooth.Plane(0).ConstRow(y);
-    const float* JXL_RESTRICT smooth_row1 = smooth.Plane(1).ConstRow(y);
-    const float* JXL_RESTRICT smooth_row2 = smooth.Plane(2).ConstRow(y);
+    const float* JXL_RESTRICT orig_row1 = forig_y.ConstRow(y);
+    const float* JXL_RESTRICT smooth_row1 = smooth_y.ConstRow(y);
     float* JXL_RESTRICT sos_row = sum_of_squares.Row(y);
 
-    for (size_t x = 0; x < forig.xsize(); x += Lanes(d)) {
-      auto v0 = Sub(Load(d, orig_row0 + x), Load(d, smooth_row0 + x));
+    for (size_t x = 0; x < forig_y.xsize(); x += Lanes(d)) {
       auto v1 = Sub(Load(d, orig_row1 + x), Load(d, smooth_row1 + x));
-      auto v2 = Sub(Load(d, orig_row2 + x), Load(d, smooth_row2 + x));
-      v0 = Mul(Mul(v0, v0), color_coef0);
-      v1 = Mul(Mul(v1, v1), color_coef1);
-      v2 = Mul(Mul(v2, v2), color_coef2);
-      const auto sos = Add(v0, Add(v1, v2));  // weighted sum of square diffs
+      const auto sos = Mul(Mul(v1, v1), color_coef1);
       Store(sos, d, sos_row + x);
     }
     return true;
   };
-  JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, forig.ysize(), ThreadPool::NoInit,
+  JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, forig_y.ysize(), ThreadPool::NoInit,
                                 process_row, "ComputeEnergyImage"));
   return sum_of_squares;
 }
@@ -93,7 +82,7 @@ HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
 namespace jxl {
-HWY_EXPORT(SumOfSquareDifferences);  // Local function
+HWY_EXPORT(SumOfSquareDifferencesY);  // Local function
 
 const int kEllipseWindowSize = 5;
 
@@ -148,31 +137,29 @@ const WeightsSeparable5& WeightsSeparable5Gaussian3() {
   return weights;
 }
 
-StatusOr<ImageF> ComputeEnergyImage(const Image3F& orig, Image3F* smooth,
+StatusOr<ImageF> ComputeEnergyImage(const Image3F& orig, ImageF* smooth_y,
                                     ThreadPool* pool) {
   JxlMemoryManager* memory_manager = orig.memory_manager();
-  // Prepare guidance images for dot selection.
+  // Prepare guidance images for dot selection (only channel 1 has non-zero
+  // weight in SumOfSquareDifferencesY).
   JXL_ASSIGN_OR_RETURN(
-      Image3F forig,
-      Image3F::Create(memory_manager, orig.xsize(), orig.ysize()));
+      ImageF forig_y,
+      ImageF::Create(memory_manager, orig.xsize(), orig.ysize()));
   JXL_ASSIGN_OR_RETURN(
-      *smooth, Image3F::Create(memory_manager, orig.xsize(), orig.ysize()));
+      *smooth_y, ImageF::Create(memory_manager, orig.xsize(), orig.ysize()));
   Rect rect(orig);
 
   const auto& weights1 = WeightsSeparable5Gaussian0_65();
   const auto& weights3 = WeightsSeparable5Gaussian3();
 
-  for (size_t c = 0; c < 3; ++c) {
-    // Use forig as temporary storage to reduce memory and keep it warmer.
-    JXL_RETURN_IF_ERROR(
-        Separable5(orig.Plane(c), rect, weights3, pool, &forig.Plane(c)));
-    JXL_RETURN_IF_ERROR(
-        Separable5(forig.Plane(c), rect, weights3, pool, &smooth->Plane(c)));
-    JXL_RETURN_IF_ERROR(
-        Separable5(orig.Plane(c), rect, weights1, pool, &forig.Plane(c)));
-  }
+  JXL_RETURN_IF_ERROR(
+      Separable5(orig.Plane(1), rect, weights3, pool, &forig_y));
+  JXL_RETURN_IF_ERROR(Separable5(forig_y, rect, weights3, pool, smooth_y));
+  JXL_RETURN_IF_ERROR(
+      Separable5(orig.Plane(1), rect, weights1, pool, &forig_y));
 
-  return HWY_DYNAMIC_DISPATCH(SumOfSquareDifferences)(forig, *smooth, pool);
+  return HWY_DYNAMIC_DISPATCH(SumOfSquareDifferencesY)(forig_y, *smooth_y,
+                                                       pool);
 }
 
 struct Pixel {
@@ -189,8 +176,9 @@ const size_t kMaxCCSize = 1000;
 
 // Extracts a connected component from a Binary image where seed is part
 // of the component
-bool ExtractComponent(const Rect& rect, ImageF* img, std::vector<Pixel>* pixels,
-                      const Pixel& seed, double threshold) {
+bool ExtractComponent(const Rect& rect, const ImageF& energy, ImageB* visited,
+                      std::vector<Pixel>* pixels, const Pixel& seed,
+                      double threshold) {
   static const std::vector<Pixel> neighbors{{1, -1}, {1, 0},   {1, 1},  {0, -1},
                                             {0, 1},  {-1, -1}, {-1, 1}, {1, 0}};
   std::vector<Pixel> q{seed};
@@ -203,9 +191,9 @@ bool ExtractComponent(const Rect& rect, ImageF* img, std::vector<Pixel>* pixels,
       Pixel child = current + delta;
       if (child.x >= 0 && static_cast<size_t>(child.x) < rect.xsize() &&
           child.y >= 0 && static_cast<size_t>(child.y) < rect.ysize()) {
-        float* value = &rect.Row(img, child.y)[child.x];
-        if (*value > threshold) {
-          *value = 0.0;
+        uint8_t& vis = visited->Row(child.y)[child.x];
+        if (!vis && rect.ConstRow(energy, child.y)[child.x] > threshold) {
+          vis = 1;
           q.push_back(child);
         }
       }
@@ -302,18 +290,20 @@ StatusOr<std::vector<ConnectedComponent>> FindCC(const ImageF& energy,
   const int kExtraRect = 4;
   JxlMemoryManager* memory_manager = energy.memory_manager();
   JXL_ASSIGN_OR_RETURN(
-      ImageF img,
-      ImageF::Create(memory_manager, energy.xsize(), energy.ysize()));
-  JXL_RETURN_IF_ERROR(CopyImageTo(energy, &img));
+      ImageB visited,
+      ImageB::Create(memory_manager, rect.xsize(), rect.ysize()));
+  ZeroFillImage(&visited);
   std::vector<ConnectedComponent> ans;
   for (size_t y = 0; y < rect.ysize(); y++) {
-    float* JXL_RESTRICT row = rect.Row(&img, y);
+    const float* JXL_RESTRICT erow = rect.ConstRow(energy, y);
+    uint8_t* JXL_RESTRICT vrow = visited.Row(y);
     for (size_t x = 0; x < rect.xsize(); x++) {
-      if (row[x] > t_high) {
+      if (!vrow[x] && erow[x] > t_high) {
         std::vector<Pixel> pixels;
-        row[x] = 0.0;
+        vrow[x] = 1;
         Pixel seed = Pixel{static_cast<int>(x), static_cast<int>(y)};
-        bool success = ExtractComponent(rect, &img, &pixels, seed, t_low);
+        bool success =
+            ExtractComponent(rect, energy, &visited, &pixels, seed, t_low);
         if (!success) continue;
 #if JXL_DEBUG_DOT_DETECT
         for (size_t i = 0; i < pixels.size(); i++) {
@@ -555,13 +545,13 @@ StatusOr<std::vector<PatchInfo>> DetectGaussianEllipses(
     const EllipseQuantParams& qParams, ThreadPool* pool) {
   JxlMemoryManager* memory_manager = opsin.memory_manager();
   std::vector<PatchInfo> dots;
-  JXL_ASSIGN_OR_RETURN(
-      Image3F smooth,
-      Image3F::Create(memory_manager, opsin.xsize(), opsin.ysize()));
-  JXL_ASSIGN_OR_RETURN(ImageF energy, ComputeEnergyImage(opsin, &smooth, pool));
+  ImageF smooth_y;
+  JXL_ASSIGN_OR_RETURN(ImageF energy,
+                       ComputeEnergyImage(opsin, &smooth_y, pool));
   JXL_ASSIGN_OR_RETURN(std::vector<ConnectedComponent> components,
                        FindCC(energy, rect, params.t_low, params.t_high,
                               params.maxWinSize, params.minScore));
+  energy = ImageF();
   size_t numCC =
       std::min(params.maxCC, (components.size() * params.percCC) / 100);
   if (components.size() > numCC) {
@@ -572,6 +562,35 @@ StatusOr<std::vector<PatchInfo>> DetectGaussianEllipses(
         });
     components.erase(components.begin() + numCC, components.end());
   }
+  if (components.empty()) {
+    return dots;
+  }
+  // Only compute smooth planes 0 and 2 when candidate components exist.
+  JXL_ASSIGN_OR_RETURN(
+      ImageF smooth_0,
+      ImageF::Create(memory_manager, opsin.xsize(), opsin.ysize()));
+  JXL_ASSIGN_OR_RETURN(
+      ImageF smooth_2,
+      ImageF::Create(memory_manager, opsin.xsize(), opsin.ysize()));
+  {
+    JXL_ASSIGN_OR_RETURN(
+        ImageF temp,
+        ImageF::Create(memory_manager, opsin.xsize(), opsin.ysize()));
+    Rect full_rect(opsin);
+    const auto& weights3 = WeightsSeparable5Gaussian3();
+    JXL_RETURN_IF_ERROR(
+        Separable5(opsin.Plane(0), full_rect, weights3, pool, &temp));
+    JXL_RETURN_IF_ERROR(
+        Separable5(temp, full_rect, weights3, pool, &smooth_0));
+    JXL_RETURN_IF_ERROR(
+        Separable5(opsin.Plane(2), full_rect, weights3, pool, &temp));
+    JXL_RETURN_IF_ERROR(
+        Separable5(temp, full_rect, weights3, pool, &smooth_2));
+  }
+  Image3F smooth;
+  smooth.Plane(0) = std::move(smooth_0);
+  smooth.Plane(1) = std::move(smooth_y);
+  smooth.Plane(2) = std::move(smooth_2);
   for (const auto& cc : components) {
     JXL_ASSIGN_OR_RETURN(GaussianEllipse ellipse,
                          FitGaussian(cc, rect, opsin, smooth));
@@ -601,8 +620,7 @@ StatusOr<std::vector<PatchInfo>> DetectGaussianEllipses(
       dots.back().second.emplace_back(static_cast<uint32_t>(x0),
                                       static_cast<uint32_t>(y0));
       QuantizedPatch& patch = dots.back().first;
-      patch.xsize = cc.bounds.xsize();
-      patch.ysize = cc.bounds.ysize();
+      patch.ResizeFPixels(cc.bounds.xsize(), cc.bounds.ysize());
       for (size_t y = 0; y < patch.ysize; y++) {
         for (size_t x = 0; x < patch.xsize; x++) {
           for (size_t c = 0; c < 3; c++) {

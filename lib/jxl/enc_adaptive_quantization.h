@@ -47,7 +47,7 @@ Status AdjustQuantField(const AcStrategyImage& ac_strategy, const Rect& rect,
 // quant_field. Also computes the dequant_map corresponding to the given
 // dequant_float_map and chosen quantization levels.
 // `linear` is only used in Kitten mode or slower.
-Status FindBestQuantizer(const FrameHeader& frame_header, const Image3F* linear,
+Status FindBestQuantizer(const FrameHeader& frame_header, Image3F* linear,
                          const Image3F& opsin, ImageF& quant_field,
                          PassesEncoderState* enc_state,
                          const JxlCmsInterface& cms, ThreadPool* pool,

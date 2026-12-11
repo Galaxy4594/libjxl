@@ -70,8 +70,11 @@ Status JxlButteraugliComparator::CompareWith(const ImageBundle& actual,
     return false;
   }
 
-  JXL_ASSIGN_OR_RETURN(ImageF temp_diffmap,
-                       ImageF::Create(memory_manager, xsize_, ysize_));
+  ImageF temp_diffmap;
+  if (xsize_ < 8 || ysize_ < 8) {
+    JXL_ASSIGN_OR_RETURN(temp_diffmap,
+                         ImageF::Create(memory_manager, xsize_, ysize_));
+  }
   const Image3F* scaled_actual_linear_srgb = &actual_linear_srgb->color();
   Image3F scaled_actual_linear_srgb_store;
   if (intensity_target_ != 0 &&

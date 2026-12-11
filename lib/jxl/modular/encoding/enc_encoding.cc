@@ -41,7 +41,7 @@ namespace jxl {
 
 namespace {
 // Plot tree (if enabled) and predictor usage map.
-constexpr bool kWantDebug = true;
+constexpr bool kWantDebug = false;
 // constexpr bool kPrintTree = false;
 
 inline std::array<uint8_t, 3> PredictorColor(Predictor p) {
@@ -267,21 +267,25 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
   MATreeLookup tree_lookup(tree);
   JXL_DEBUG_V(3, "Encoding using a MA tree with %" PRIuS " nodes", tree.size());
 
-  // Check if this tree is a WP-only tree with a small enough property value
-  // range.
-  // Initialized to avoid clang-tidy complaining.
-  auto tree_lut = jxl::make_unique<TreeLut<uint16_t, false, false>>();
-  if (is_wp_only) {
-    is_wp_only = TreeToLookupTable(tree, *tree_lut);
-  }
-  if (is_gradient_only) {
-    is_gradient_only = TreeToLookupTable(tree, *tree_lut);
+  // Check if this tree is a WP-only or gradient-only tree with a small enough
+  // property value range.
+  std::unique_ptr<TreeLut<uint16_t, false, false>> tree_lut;
+  if (is_wp_only || is_gradient_only) {
+    tree_lut = jxl::make_unique<TreeLut<uint16_t, false, false>>();
+    if (is_wp_only) {
+      is_wp_only = TreeToLookupTable(tree, *tree_lut);
+    }
+    if (is_gradient_only) {
+      is_gradient_only = TreeToLookupTable(tree, *tree_lut);
+    }
   }
 
   if (is_wp_only && !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Weighted)[c]),
-                &predictor_img.Plane(c));
+    if (kWantDebug) {
+      for (size_t c = 0; c < 3; c++) {
+        FillImage(static_cast<float>(PredictorColor(Predictor::Weighted)[c]),
+                  &predictor_img.Plane(c));
+      }
     }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     weighted::State wp_state(wp_header, channel.w, channel.h);
@@ -316,9 +320,11 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
   } else if (tree.size() == 1 && tree[0].predictor == Predictor::Gradient &&
              tree[0].multiplier == 1 && tree[0].predictor_offset == 0 &&
              !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Gradient)[c]),
-                &predictor_img.Plane(c));
+    if (kWantDebug) {
+      for (size_t c = 0; c < 3; c++) {
+        FillImage(static_cast<float>(PredictorColor(Predictor::Gradient)[c]),
+                  &predictor_img.Plane(c));
+      }
     }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     bool unhealthy = false;
@@ -338,9 +344,11 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
       return JXL_FAILURE("Residual overflow");
     }
   } else if (is_gradient_only && !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Gradient)[c]),
-                &predictor_img.Plane(c));
+    if (kWantDebug) {
+      for (size_t c = 0; c < 3; c++) {
+        FillImage(static_cast<float>(PredictorColor(Predictor::Gradient)[c]),
+                  &predictor_img.Plane(c));
+      }
     }
     const ptrdiff_t onerow = channel.plane.PixelsPerRow();
     bool unhealthy = false;
@@ -368,9 +376,11 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
   } else if (tree.size() == 1 && tree[0].predictor == Predictor::Zero &&
              tree[0].multiplier == 1 && tree[0].predictor_offset == 0 &&
              !skip_encoder_fast_path) {
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(Predictor::Zero)[c]),
-                &predictor_img.Plane(c));
+    if (kWantDebug) {
+      for (size_t c = 0; c < 3; c++) {
+        FillImage(static_cast<float>(PredictorColor(Predictor::Zero)[c]),
+                  &predictor_img.Plane(c));
+      }
     }
     for (size_t y = 0; y < channel.h; y++) {
       const pixel_type *JXL_RESTRICT p = channel.Row(y);
@@ -382,9 +392,11 @@ Status EncodeModularChannelMAANS(const Image &image, pixel_type chan,
              (tree[0].multiplier & (tree[0].multiplier - 1)) == 0 &&
              tree[0].predictor_offset == 0 && !skip_encoder_fast_path) {
     // multiplier is a power of 2.
-    for (size_t c = 0; c < 3; c++) {
-      FillImage(static_cast<float>(PredictorColor(tree[0].predictor)[c]),
-                &predictor_img.Plane(c));
+    if (kWantDebug) {
+      for (size_t c = 0; c < 3; c++) {
+        FillImage(static_cast<float>(PredictorColor(tree[0].predictor)[c]),
+                  &predictor_img.Plane(c));
+      }
     }
     uint32_t mul_shift =
         FloorLog2Nonzero(static_cast<uint32_t>(tree[0].multiplier));
@@ -577,23 +589,25 @@ StatusOr<Tree> LearnTree(
   JXL_RETURN_IF_ERROR(
       tree_samples.SetProperties(options[start].splitting_heuristics_properties,
                                  options[start].wp_tree_mode));
-  uint32_t max_c = 0;
-  std::vector<pixel_type> pixel_samples;
-  std::vector<pixel_type> diff_samples;
-  std::vector<uint32_t> group_pixel_count;
-  std::vector<uint32_t> channel_pixel_count;
-  for (uint32_t i = start; i < stop; i++) {
-    max_c = std::max<uint32_t>(images[i].channel.size(), max_c);
-    CollectPixelSamples(images[i], options[i], i, group_pixel_count,
-                        channel_pixel_count, pixel_samples, diff_samples);
-  }
   StaticPropRange range;
-  range[0] = {{0, max_c}};
-  range[1] = {{start, stop}};
+  {
+    uint32_t max_c = 0;
+    std::vector<pixel_type> pixel_samples;
+    std::vector<pixel_type> diff_samples;
+    std::vector<uint32_t> group_pixel_count;
+    std::vector<uint32_t> channel_pixel_count;
+    for (uint32_t i = start; i < stop; i++) {
+      max_c = std::max<uint32_t>(images[i].channel.size(), max_c);
+      CollectPixelSamples(images[i], options[i], i, group_pixel_count,
+                          channel_pixel_count, pixel_samples, diff_samples);
+    }
+    range[0] = {{0, max_c}};
+    range[1] = {{start, stop}};
 
-  tree_samples.PreQuantizeProperties(
-      range, multiplier_info, group_pixel_count, channel_pixel_count,
-      pixel_samples, diff_samples, options[start].max_property_values);
+    tree_samples.PreQuantizeProperties(
+        range, multiplier_info, group_pixel_count, channel_pixel_count,
+        pixel_samples, diff_samples, options[start].max_property_values);
+  }
 
   size_t total_pixels = 0;
   for (size_t i = 0; i < images[start].channel.size(); i++) {

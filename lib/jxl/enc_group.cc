@@ -401,19 +401,37 @@ Status ComputeCoefficients(size_t group_idx, PassesEncoderState* enc_state,
   ImageI& full_quant_field = enc_state->shared.raw_quant_field;
   const CompressParams& cparams = enc_state->cparams;
 
-  const size_t dct_scratch_size =
-      3 * (MaxVectorSize() / sizeof(float)) * AcStrategy::kMaxBlockDim;
+  size_t max_coeff_area = kDCTBlockSize;
+  size_t max_block_dim = kBlockDim;
+  for (size_t by = 0; by < ysize_blocks; ++by) {
+    AcStrategyRow acs_row =
+        enc_state->shared.ac_strategy.ConstRow(block_group_rect, by);
+    for (size_t bx = 0; bx < xsize_blocks; ++bx) {
+      AcStrategy acs = acs_row[bx];
+      if (!acs.IsFirstBlock()) continue;
+      size_t xb = acs.covered_blocks_x();
+      size_t yb = acs.covered_blocks_y();
+      max_coeff_area = std::max(max_coeff_area, kDCTBlockSize * xb * yb);
+      max_block_dim = std::max(max_block_dim, kBlockDim * std::max(xb, yb));
+    }
+  }
 
-  // TODO(veluca): consider strategies to reduce this memory.
-  size_t mem_bytes = 3 * AcStrategy::kMaxCoeffArea * sizeof(int32_t);
+  const size_t dct_scratch_size =
+      3 * (MaxVectorSize() / sizeof(float)) * max_block_dim;
+  // DCFromLowestFrequencies requires at least 4 * kMaxCoeffBlocks^2 floats.
+  const size_t dc_scratch_size =
+      4 * AcStrategy::kMaxCoeffBlocks * AcStrategy::kMaxCoeffBlocks;
+  const size_t scratch_size =
+      std::max(2 * max_coeff_area + dct_scratch_size, dc_scratch_size);
+
+  size_t mem_bytes = 3 * max_coeff_area * sizeof(int32_t);
   JXL_ASSIGN_OR_RETURN(auto mem,
                        AlignedMemory::Create(memory_manager, mem_bytes));
-  size_t fmem_bytes =
-      (5 * AcStrategy::kMaxCoeffArea + dct_scratch_size) * sizeof(float);
+  size_t fmem_bytes = (3 * max_coeff_area + scratch_size) * sizeof(float);
   JXL_ASSIGN_OR_RETURN(auto fmem,
                        AlignedMemory::Create(memory_manager, fmem_bytes));
   float* JXL_RESTRICT scratch_space =
-      fmem.address<float>() + 3 * AcStrategy::kMaxCoeffArea;
+      fmem.address<float>() + 3 * max_coeff_area;
   {
     // Only use error diffusion in Squirrel mode or slower.
     const bool error_diffusion = cparams.speed_tier <= SpeedTier::kSquirrel;

@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -347,29 +349,31 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
   }
 
   // Search for "similar enough" pixels near the screenshot-like areas.
+  // Each background pixel stores (dx, dy) = (src - cur) in [-50, 50] instead
+  // of copying 3 full float planes (saves 12 B/px vs background + is_background
+  // + visited).
+  constexpr int kDistanceLimit = 50;
+  constexpr int8_t kNotBackground = 127;
+  constexpr int8_t kVisitedNonBg = 126;
   JXL_ASSIGN_OR_RETURN(
-      ImageB is_background,
-      ImageB::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
-  ZeroFillImage(&is_background);
+      ImageSB bg_dx,
+      ImageSB::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
   JXL_ASSIGN_OR_RETURN(
-      Image3F background,
-      Image3F::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
-  ZeroFillImage(&background);
-  constexpr size_t kDistanceLimit = 50;
-  float* JXL_RESTRICT background_rows[3] = {
-      background.PlaneRow(0, 0),
-      background.PlaneRow(1, 0),
-      background.PlaneRow(2, 0),
+      ImageSB bg_dy,
+      ImageSB::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
+  FillImage(kNotBackground, &bg_dx);
+  int8_t* JXL_RESTRICT bg_dx_row = bg_dx.Row(0);
+  int8_t* JXL_RESTRICT bg_dy_row = bg_dy.Row(0);
+  const size_t bg_dx_stride = bg_dx.PixelsPerRow();
+  const size_t bg_dy_stride = bg_dy.PixelsPerRow();
+  const auto get_bg_dx = [&](const XY& p) -> int8_t& {
+    return bg_dx_row[p.second * bg_dx_stride + p.first];
   };
-  const size_t background_stride = background.PixelsPerRow();
-  uint8_t* JXL_RESTRICT is_background_row = is_background.Row(0);
-  const size_t is_background_stride = is_background.PixelsPerRow();
-  const auto is_bg = [&](const XY& p) -> uint8_t& {
-    return is_background_row[p.second * is_background_stride + p.first];
+  const auto get_bg_dy = [&](const XY& p) -> int8_t& {
+    return bg_dy_row[p.second * bg_dy_stride + p.first];
   };
-  std::vector<std::pair<XY, XY>> queue;
-  queue.reserve(2 * num_seeds * kPatchSide * kPatchSide);
-  size_t queue_front = 0;
+  const auto is_bg_val = [&](int8_t v) -> bool { return v <= kDistanceLimit; };
+  std::deque<std::pair<XY, XY>> queue;
   // TODO(eustas): coalesce neighbours, leave only border.
   if (can_have_seeds) {
     for (size_t py = 1; py < ph - 1; py++) {
@@ -380,22 +384,17 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
           for (size_t x = px * kPatchSide; x < (px + 1) * kPatchSide; ++x) {
             XY p = {static_cast<uint32_t>(x), static_cast<uint32_t>(y)};
             queue.emplace_back(p, p);
-            is_bg(p) = 1;
+            get_bg_dx(p) = 0;
+            get_bg_dy(p) = 0;
           }
         }
       }
     }
   }
-  while (queue_front < queue.size()) {
-    XY cur = queue[queue_front].first;
-    XY src = queue[queue_front].second;
-    queue_front++;
-    Color src_color;
-    for (size_t c = 0; c < 3; c++) {
-      float clr = opsin_rows[c][src.second * opsin_stride + src.first];
-      src_color[c] = clr;
-      background_rows[c][cur.second * background_stride + cur.first] = clr;
-    }
+  while (!queue.empty()) {
+    XY cur = queue.front().first;
+    XY src = queue.front().second;
+    queue.pop_front();
     for (int dx = -kSearchRadius; dx <= kSearchRadius; dx++) {
       for (int dy = -kSearchRadius; dy <= kSearchRadius; dy++) {
         XY next{cur.first + dx, cur.second + dy};
@@ -404,27 +403,50 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
             static_cast<uint32_t>(next.second) >= frame_dim.ysize) {
           continue;
         }
-        uint8_t& bg = is_bg(next);
-        if (bg) continue;
-        if (static_cast<uint32_t>(
-                std::abs(next.first - static_cast<int>(src.first)) +
-                std::abs(next.second - static_cast<int>(src.second))) >
-            kDistanceLimit) {
+        int8_t& bg = get_bg_dx(next);
+        if (is_bg_val(bg)) continue;
+        int off_x = static_cast<int>(src.first) - next.first;
+        int off_y = static_cast<int>(src.second) - next.second;
+        if (std::abs(off_x) + std::abs(off_y) > kDistanceLimit) {
           continue;
         }
         if (is_similar(src, next)) {
           queue.emplace_back(next, src);
-          bg = 1;
+          bg = static_cast<int8_t>(off_x);
+          get_bg_dy(next) = static_cast<int8_t>(off_y);
         }
       }
     }
   }
-  queue.clear();
+  std::deque<std::pair<XY, XY>>().swap(queue);
 
   ImageF ccs;
   Rng rng(0);
   bool paint_ccs = false;
   if (WantDebugOutput(cparams)) {
+    JXL_ASSIGN_OR_RETURN(
+        ImageB is_background,
+        ImageB::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
+    JXL_ASSIGN_OR_RETURN(
+        Image3F background,
+        Image3F::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
+    ZeroFillImage(&is_background);
+    ZeroFillImage(&background);
+    for (size_t y = 0; y < frame_dim.ysize; ++y) {
+      for (size_t x = 0; x < frame_dim.xsize; ++x) {
+        int8_t odx = bg_dx_row[y * bg_dx_stride + x];
+        if (is_bg_val(odx)) {
+          is_background.Row(y)[x] = 1;
+          size_t sx = static_cast<size_t>(static_cast<int>(x) + odx);
+          size_t sy = static_cast<size_t>(static_cast<int>(y) +
+                                          bg_dy_row[y * bg_dy_stride + x]);
+          for (size_t c = 0; c < 3; ++c) {
+            background.PlaneRow(c, y)[x] =
+                opsin_rows[c][sy * opsin_stride + sx];
+          }
+        }
+      }
+    }
     JXL_RETURN_IF_ERROR(
         DumpPlaneNormalized(cparams, "is_background", is_background));
     if (is_xyb) {
@@ -441,10 +463,12 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
   constexpr float kVerySimilarThreshold = 0.03f;
   constexpr float kHasSimilarThreshold = 0.03f;
 
-  const float* JXL_RESTRICT const_background_rows[3] = {
-      background_rows[0], background_rows[1], background_rows[2]};
+  auto bg_src = [&](std::pair<int, int> p) -> std::pair<int, int> {
+    return {p.first + bg_dx_row[p.second * bg_dx_stride + p.first],
+            p.second + bg_dy_row[p.second * bg_dy_stride + p.first]};
+  };
   auto is_similar_b = [&](std::pair<int, int> p1, std::pair<int, int> p2) {
-    return is_similar_impl(p1, p2, const_background_rows, background_stride,
+    return is_similar_impl(bg_src(p1), bg_src(p2), opsin_rows, opsin_stride,
                            kVerySimilarThreshold);
   };
 
@@ -453,17 +477,23 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
 
   // Find small CC outside the "similar enough" areas, compute bounding boxes,
   // and run heuristics to exclude some patches.
-  JXL_ASSIGN_OR_RETURN(
-      ImageB visited,
-      ImageB::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
-  ZeroFillImage(&visited);
-  uint8_t* JXL_RESTRICT visited_row = visited.Row(0);
-  const size_t visited_stride = visited.PixelsPerRow();
+  struct CandidatePatch {
+    QuantizedPatch patch;
+    std::pair<uint32_t, uint32_t> pos;
+    Color ref;
+    bool operator<(const CandidatePatch& other) const {
+      if (patch < other.patch) return true;
+      if (other.patch < patch) return false;
+      return pos < other.pos;
+    }
+  };
+  std::vector<CandidatePatch> candidates;
+  int8_t tmp_pixels[3][kMaxPatchSize * kMaxPatchSize];
   std::vector<std::pair<uint32_t, uint32_t>> cc;
   std::vector<std::pair<uint32_t, uint32_t>> stack;
   for (size_t y = 0; y < frame_dim.ysize; y++) {
     for (size_t x = 0; x < frame_dim.xsize; x++) {
-      if (is_background_row[y * is_background_stride + x]) continue;
+      if (bg_dx_row[y * bg_dx_stride + x] != kNotBackground) continue;
       cc.clear();
       stack.clear();
       stack.emplace_back(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
@@ -477,8 +507,9 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
       while (!stack.empty()) {
         std::pair<uint32_t, uint32_t> cur = stack.back();
         stack.pop_back();
-        if (visited_row[cur.second * visited_stride + cur.first]) continue;
-        visited_row[cur.second * visited_stride + cur.first] = 1;
+        int8_t& cur_state = bg_dx_row[cur.second * bg_dx_stride + cur.first];
+        if (cur_state != kNotBackground) continue;
+        cur_state = kVisitedNonBg;
         if (cur.first < min_x) min_x = cur.first;
         if (cur.first > max_x) max_x = cur.first;
         if (cur.second < min_y) min_y = cur.second;
@@ -497,9 +528,12 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
               continue;
             }
             std::pair<uint32_t, uint32_t> next{next_first, next_second};
-            if (!is_background_row[next.second * is_background_stride +
-                                   next.first]) {
-              stack.push_back(next);
+            int8_t next_state =
+                bg_dx_row[next.second * bg_dx_stride + next.first];
+            if (!is_bg_val(next_state)) {
+              if (next_state == kNotBackground) {
+                stack.push_back(next);
+              }
             } else {
               if (!found_border) {
                 reference = next;
@@ -515,9 +549,11 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
           max_y - min_y >= kMaxPatchSize) {
         continue;
       }
-      size_t bpos = background_stride * reference.second + reference.first;
-      Color ref = {background_rows[0][bpos], background_rows[1][bpos],
-                   background_rows[2][bpos]};
+      auto ref_src = bg_src({static_cast<int>(reference.first),
+                             static_cast<int>(reference.second)});
+      size_t opos_ref = opsin_stride * ref_src.second + ref_src.first;
+      Color ref = {opsin_rows[0][opos_ref], opsin_rows[1][opos_ref],
+                   opsin_rows[2][opos_ref]};
       bool has_similar = false;
       for (size_t iy = std::max<int>(
                static_cast<int32_t>(min_y) - kHasSimilarRadius, 0);
@@ -536,31 +572,34 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
         }
       }
       if (!has_similar) continue;
-      info.emplace_back();
-      info.back().second.emplace_back(static_cast<uint32_t>(min_x),
-                                      static_cast<uint32_t>(min_y));
-      QuantizedPatch& patch = info.back().first;
-      patch.xsize = max_x - min_x + 1;
-      patch.ysize = max_y - min_y + 1;
+      const size_t pxsize = max_x - min_x + 1;
+      const size_t pysize = max_y - min_y + 1;
       bool too_big = false;
       bool too_small = true;
       for (size_t c : {1, 0, 2}) {
         for (size_t iy = min_y; iy <= max_y; iy++) {
           for (size_t ix = min_x; ix <= max_x; ix++) {
-            size_t offset = (iy - min_y) * patch.xsize + ix - min_x;
+            size_t offset = (iy - min_y) * pxsize + ix - min_x;
             float fval = opsin_rows[c][iy * opsin_stride + ix] - ref[c];
-            patch.fpixels[c][offset] = fval;
-            int val = pci.Quantize(patch.fpixels[c][offset], c);
+            int val = pci.Quantize(fval, c);
             int8_t qval = static_cast<int8_t>(val);
-            patch.pixels[c][offset] = qval;
+            tmp_pixels[c][offset] = qval;
             too_big |= (val != static_cast<int>(qval));
             too_small &= (val < kMinPeak) && (val > -kMinPeak);
           }
         }
       }
       if (too_small || too_big) {
-        info.pop_back();
         continue;
+      }
+      candidates.emplace_back();
+      CandidatePatch& cand = candidates.back();
+      cand.pos = {static_cast<uint32_t>(min_x), static_cast<uint32_t>(min_y)};
+      cand.ref = ref;
+      cand.patch.ResizePixels(pxsize, pysize);
+      for (size_t c = 0; c < 3; ++c) {
+        memcpy(cand.patch.pixels[c].data(), tmp_pixels[c],
+               pxsize * pysize * sizeof(int8_t));
       }
       if (paint_ccs) {
         float cc_color = rng.UniformF(0.5, 1.0);
@@ -570,40 +609,56 @@ StatusOr<std::vector<PatchInfo>> FindTextLikePatches(
       }
     }
   }
+  // Free background offset planes and traversal scratch before sorting.
+  bg_dx = ImageSB();
+  bg_dy = ImageSB();
+  std::vector<std::pair<uint32_t, uint32_t>>().swap(cc);
+  std::vector<std::pair<uint32_t, uint32_t>>().swap(stack);
 
   if (paint_ccs) {
     JXL_ENSURE(WantDebugOutput(cparams));
     JXL_RETURN_IF_ERROR(DumpPlaneNormalized(cparams, "ccs", ccs));
   }
-  if (info.empty()) {
+  if (candidates.empty()) {
     return info;
   }
 
-  // Remove duplicates.
+  // Remove duplicates and materialize fpixels only for surviving patches.
   constexpr size_t kMinPatchOccurrences = 2;
-  std::sort(info.begin(), info.end());
-  size_t unique = 0;
-  for (size_t i = 1; i < info.size(); i++) {
-    if (info[i].first == info[unique].first) {
-      info[unique].second.insert(info[unique].second.end(),
-                                 info[i].second.begin(), info[i].second.end());
-    } else {
-      if (info[unique].second.size() >= kMinPatchOccurrences) {
-        unique++;
-      }
-      info[unique] = info[i];
-    }
-  }
-  if (info[unique].second.size() >= kMinPatchOccurrences) {
-    unique++;
-  }
-  info.resize(unique);
-
+  std::sort(candidates.begin(), candidates.end());
   size_t max_patch_size = 0;
-
-  for (const auto& patch : info) {
-    size_t pixels = patch.first.xsize * patch.first.ysize;
-    if (pixels > max_patch_size) max_patch_size = pixels;
+  for (size_t i = 0; i < candidates.size();) {
+    size_t j = i + 1;
+    while (j < candidates.size() &&
+           candidates[j].patch == candidates[i].patch) {
+      ++j;
+    }
+    if (j - i >= kMinPatchOccurrences) {
+      info.emplace_back();
+      QuantizedPatch& patch = info.back().first;
+      patch = std::move(candidates[i].patch);
+      auto& positions = info.back().second;
+      positions.reserve(j - i);
+      for (size_t k = i; k < j; ++k) {
+        positions.push_back(candidates[k].pos);
+      }
+      const size_t min_x = candidates[i].pos.first;
+      const size_t min_y = candidates[i].pos.second;
+      const Color& ref = candidates[i].ref;
+      patch.ResizeFPixels(patch.xsize, patch.ysize);
+      for (size_t c = 0; c < 3; ++c) {
+        for (size_t dy = 0; dy < patch.ysize; ++dy) {
+          for (size_t dx = 0; dx < patch.xsize; ++dx) {
+            patch.fpixels[c][dy * patch.xsize + dx] =
+                opsin_rows[c][(min_y + dy) * opsin_stride + (min_x + dx)] -
+                ref[c];
+          }
+        }
+      }
+      size_t pixels = patch.xsize * patch.ysize;
+      if (pixels > max_patch_size) max_patch_size = pixels;
+    }
+    i = j;
   }
 
   // don't use patches if all patches are smaller than this
@@ -781,6 +836,8 @@ Status FindBestPatchDictionary(const Image3F& opsin,
     }
     pref_positions.emplace_back(ref_pos);
   }
+  info.clear();
+  info.shrink_to_fit();
 
   CompressParams cparams = state->cparams;
   // Recursive application of patches could create very weird issues.

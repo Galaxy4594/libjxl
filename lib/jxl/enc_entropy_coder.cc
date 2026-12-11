@@ -251,6 +251,9 @@ Status TokenizeCoefficientsT(const coeff_order_t* JXL_RESTRICT orders,
       }
     }
   }
+  if (output->capacity() > output->size() + output->size() / 4) {
+    output->shrink_to_fit();
+  }
   return true;
 }
 

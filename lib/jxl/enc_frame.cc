@@ -1255,22 +1255,30 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
 }
 
 Status ComputeVarDCTEncodingData(const FrameHeader& frame_header,
-                                 const Image3F* linear,
-                                 Image3F* JXL_RESTRICT opsin, const Rect& rect,
-                                 const JxlCmsInterface& cms, ThreadPool* pool,
+                                 Image3F* linear, Image3F* JXL_RESTRICT opsin,
+                                 const Rect& rect, const JxlCmsInterface& cms,
+                                 ThreadPool* pool,
                                  ModularFrameEncoder* enc_modular,
                                  PassesEncoderState* enc_state,
                                  AuxOut* aux_out) {
   JXL_ENSURE((rect.xsize() % kBlockDim) == 0 &&
              (rect.ysize() % kBlockDim) == 0);
   JxlMemoryManager* memory_manager = enc_state->memory_manager();
-  // Save pre-Gaborish opsin for AR control field heuristics computation.
+  const CompressParams& cparams = enc_state->cparams;
+  const bool need_ar_heuristics =
+      cparams.butteraugli_distance >= kMinButteraugliForDynamicAR &&
+      cparams.speed_tier <= SpeedTier::kWombat &&
+      frame_header.loop_filter.epf_iters > 0;
+  // Save pre-Gaborish opsin only when AR control field heuristics will run.
   Image3F orig_opsin;
-  JXL_ASSIGN_OR_RETURN(
-      orig_opsin, Image3F::Create(memory_manager, rect.xsize(), rect.ysize()));
-  JXL_RETURN_IF_ERROR(CopyImageTo(rect, *opsin, Rect(orig_opsin), &orig_opsin));
-  JXL_RETURN_IF_ERROR(orig_opsin.ShrinkTo(enc_state->shared.frame_dim.xsize,
-                                          enc_state->shared.frame_dim.ysize));
+  if (need_ar_heuristics) {
+    JXL_ASSIGN_OR_RETURN(
+        orig_opsin, Image3F::Create(memory_manager, rect.xsize(), rect.ysize()));
+    JXL_RETURN_IF_ERROR(
+        CopyImageTo(rect, *opsin, Rect(orig_opsin), &orig_opsin));
+    JXL_RETURN_IF_ERROR(orig_opsin.ShrinkTo(enc_state->shared.frame_dim.xsize,
+                                            enc_state->shared.frame_dim.ysize));
+  }
 
   JXL_RETURN_IF_ERROR(LossyFrameHeuristics(frame_header, enc_state, enc_modular,
                                            linear, opsin, rect, cms, pool,
@@ -1278,11 +1286,16 @@ Status ComputeVarDCTEncodingData(const FrameHeader& frame_header,
 
   JXL_RETURN_IF_ERROR(InitializePassesEncoder(
       frame_header, *opsin, rect, cms, pool, enc_state, enc_modular, aux_out));
+  // opsin is no longer needed after InitializePassesEncoder; free it before
+  // ComputeARHeuristics allocates reconstruction buffers.
+  *opsin = Image3F();
 
   JXL_RETURN_IF_ERROR(
       ComputeARHeuristics(frame_header, enc_state, orig_opsin, rect, pool));
   orig_opsin = Image3F();
   enc_state->initial_quant_masking1x1 = ImageF();
+  enc_state->shared.dc_storage = Image3F();
+  enc_state->shared.dc = nullptr;
 
   JXL_RETURN_IF_ERROR(ComputeACMetadata(pool, enc_state, enc_modular));
 
@@ -1559,6 +1572,13 @@ Status EncodeGroups(const FrameHeader& frame_header,
           output, my_aux_out, LayerType::ControlFields,
           ModularStreamId::ACMetadata(group_index)));
     }
+    if (!is_small_image) {
+      JXL_RETURN_IF_ERROR(output->WithMaxBits(8, LayerType::Ac, my_aux_out, [&] {
+        output->ZeroPadToByte();  // end of group.
+        return true;
+      }));
+      JXL_RETURN_IF_ERROR(output->Shrink());
+    }
     return true;
   };
   if (enc_state->streaming_mode) {
@@ -1604,6 +1624,14 @@ Status EncodeGroups(const FrameHeader& frame_header,
                   " encoded size is %" PRIuS " bits",
                   group_index, ac_group_id, i,
                   ac_group_code(i, group_index)->BitsWritten());
+      if (!is_small_image) {
+        BitWriter* bw = ac_group_code(i, group_index);
+        JXL_RETURN_IF_ERROR(bw->WithMaxBits(8, LayerType::Ac, my_aux_out, [&] {
+          bw->ZeroPadToByte();  // end of group.
+          return true;
+        }));
+        JXL_RETURN_IF_ERROR(bw->Shrink());
+      }
     }
     return true;
   };
@@ -1613,10 +1641,13 @@ Status EncodeGroups(const FrameHeader& frame_header,
   static_cast<void>(resize_aux_outs(0));
 
   for (std::unique_ptr<BitWriter>& bw : *group_codes) {
-    JXL_RETURN_IF_ERROR(bw->WithMaxBits(8, LayerType::Ac, aux_out, [&] {
-      bw->ZeroPadToByte();  // end of group.
-      return true;
-    }));
+    if (bw->BitsWritten() % kBitsPerByte != 0) {
+      JXL_RETURN_IF_ERROR(bw->WithMaxBits(8, LayerType::Ac, aux_out, [&] {
+        bw->ZeroPadToByte();  // end of group.
+        return true;
+      }));
+    }
+    JXL_RETURN_IF_ERROR(bw->Shrink());
   }
   return true;
 }
@@ -1647,32 +1678,33 @@ Status ComputeEncodingData(
 
   shared.image_features.patches.SetShared(&shared.reference_frames);
   const FrameDimensions& frame_dim = shared.frame_dim;
-  JXL_ASSIGN_OR_RETURN(
-      shared.ac_strategy,
-      AcStrategyImage::Create(memory_manager, frame_dim.xsize_blocks,
-                              frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(shared.raw_quant_field,
-                       ImageI::Create(memory_manager, frame_dim.xsize_blocks,
-                                      frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(shared.epf_sharpness,
-                       ImageB::Create(memory_manager, frame_dim.xsize_blocks,
-                                      frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(
-      shared.cmap, ColorCorrelationMap::Create(memory_manager, frame_dim.xsize,
-                                               frame_dim.ysize));
   shared.coeff_order_size = kCoeffOrderMaxSize;
   if (frame_header.encoding == FrameEncoding::kVarDCT) {
+    JXL_ASSIGN_OR_RETURN(
+        shared.ac_strategy,
+        AcStrategyImage::Create(memory_manager, frame_dim.xsize_blocks,
+                                frame_dim.ysize_blocks));
+    JXL_ASSIGN_OR_RETURN(shared.raw_quant_field,
+                         ImageI::Create(memory_manager, frame_dim.xsize_blocks,
+                                        frame_dim.ysize_blocks));
+    JXL_ASSIGN_OR_RETURN(shared.epf_sharpness,
+                         ImageB::Create(memory_manager, frame_dim.xsize_blocks,
+                                        frame_dim.ysize_blocks));
+    if (!jpeg_data) {
+      JXL_ASSIGN_OR_RETURN(
+          shared.cmap, ColorCorrelationMap::Create(
+                           memory_manager, frame_dim.xsize, frame_dim.ysize));
+    }
     shared.coeff_orders.resize(frame_header.passes.num_passes *
                                kCoeffOrderMaxSize);
+    JXL_ASSIGN_OR_RETURN(shared.quant_dc,
+                         ImageB::Create(memory_manager, frame_dim.xsize_blocks,
+                                        frame_dim.ysize_blocks));
+    JXL_ASSIGN_OR_RETURN(shared.dc_storage,
+                         Image3F::Create(memory_manager, frame_dim.xsize_blocks,
+                                         frame_dim.ysize_blocks));
+    shared.dc = &shared.dc_storage;
   }
-
-  JXL_ASSIGN_OR_RETURN(shared.quant_dc,
-                       ImageB::Create(memory_manager, frame_dim.xsize_blocks,
-                                      frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(shared.dc_storage,
-                       Image3F::Create(memory_manager, frame_dim.xsize_blocks,
-                                       frame_dim.ysize_blocks));
-  shared.dc = &shared.dc_storage;
 
   const size_t num_extra_channels = metadata->m.num_extra_channels;
   const ExtraChannelInfo* alpha_eci = metadata->m.Find(ExtraChannel::kAlpha);
@@ -1717,8 +1749,7 @@ Status ComputeEncodingData(
   JXL_RETURN_IF_ERROR(CopyExtraChannels(input, patch_rect, frame_info,
                                         metadata->m, has_interleaved_alpha,
                                         pool, &extra_channels));
-  if (!jpeg_data && !enc_state.streaming_mode &&
-      cparams.speed_tier != SpeedTier::kTectonicPlate) {
+  if (!jpeg_data && !enc_state.streaming_mode) {
     frame_data.ReleaseBuffers();
   }
 
@@ -1730,8 +1761,15 @@ Status ComputeEncodingData(
   if (!jpeg_data) {
     if (frame_header.color_transform == ColorTransform::kXYB &&
         frame_info.ib_needs_color_transform) {
-      if (frame_header.encoding == FrameEncoding::kVarDCT &&
-          cparams.speed_tier <= SpeedTier::kKitten) {
+      const bool need_linear_for_butteraugli =
+          frame_header.encoding == FrameEncoding::kVarDCT &&
+          cparams.speed_tier <= SpeedTier::kKitten &&
+          !enc_state.streaming_mode &&
+          !cparams.disable_perceptual_optimizations &&
+          !cparams.max_error_mode &&
+          !(cparams.resampling > 1 &&
+            cparams.original_butteraugli_distance <= 4.0 * cparams.resampling);
+      if (need_linear_for_butteraugli) {
         JXL_ASSIGN_OR_RETURN(linear_storage,
                              Image3F::Create(memory_manager, patch_rect.xsize(),
                                              patch_rect.ysize()));
@@ -1817,10 +1855,12 @@ Status ComputeEncodingData(
 
   if (cparams.modular_mode || !extra_channels.empty()) {
     JXL_RETURN_IF_ERROR(enc_modular.ComputeEncodingData(
-        frame_header, metadata->m, &color, extra_channels, group_rect,
+        frame_header, metadata->m, &color, &extra_channels, group_rect,
         frame_dim, frame_area_rect, &enc_state, cms, pool, aux_out,
         /*do_color=*/cparams.modular_mode));
   }
+  extra_channels.clear();
+  extra_channels.shrink_to_fit();
 
   if (!enc_state.streaming_mode) {
     // If checks pass here and CanDoStreamingEncoding returns false
@@ -2727,6 +2767,8 @@ Status EncodeFrame(JxlMemoryManager* memory_manager,
     cparams.speed_tier = SpeedTier::kThunder;
   }
   if (cparams.speed_tier == SpeedTier::kTectonicPlate) {
+    // Keep frame_data buffers intact across concurrent trial runs.
+    frame_data.SetKeepBuffers(true);
     // Test palette performance to inform later trials.
     std::vector<CompressParams> all_params;
     CompressParams cparams_attempt = cparams;
@@ -2793,6 +2835,7 @@ Status EncodeFrame(JxlMemoryManager* memory_manager,
     } else {
       cparams = all_params_test[best_idx_test];
     }
+    frame_data.SetKeepBuffers(false);
   }
 
   JXL_RETURN_IF_ERROR(ParamsPostInit(&cparams));

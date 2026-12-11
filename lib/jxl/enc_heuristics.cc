@@ -334,15 +334,13 @@ Status DownsampleImage2_Sharper(const ImageF& input, ImageF* output) {
   int64_t xsize = input.xsize();
   int64_t ysize = input.ysize();
 
-  JXL_ASSIGN_OR_RETURN(ImageF box_downsample,
-                       ImageF::Create(memory_manager, xsize, ysize));
-  JXL_RETURN_IF_ERROR(CopyImageTo(input, &box_downsample));
-  JXL_ASSIGN_OR_RETURN(box_downsample, DownsampleImage(box_downsample, 2));
+  JXL_ASSIGN_OR_RETURN(ImageF box_downsample, DownsampleImage(input, 2));
 
   JXL_ASSIGN_OR_RETURN(ImageF mask,
                        ImageF::Create(memory_manager, box_downsample.xsize(),
                                       box_downsample.ysize()));
   CreateMask(box_downsample, mask);
+  box_downsample = ImageF();
 
   for (size_t y = 0; y < output->ysize(); y++) {
     float* row_out = output->Row(y);
@@ -662,14 +660,12 @@ Status DownsampleImage2_Iterative(const ImageF& orig, ImageF* output) {
   int64_t ysize2 = DivCeil(orig.ysize(), 2);
   JxlMemoryManager* memory_manager = orig.memory_manager();
 
-  JXL_ASSIGN_OR_RETURN(ImageF box_downsample,
-                       ImageF::Create(memory_manager, xsize, ysize));
-  JXL_RETURN_IF_ERROR(CopyImageTo(orig, &box_downsample));
-  JXL_ASSIGN_OR_RETURN(box_downsample, DownsampleImage(box_downsample, 2));
+  JXL_ASSIGN_OR_RETURN(ImageF box_downsample, DownsampleImage(orig, 2));
   JXL_ASSIGN_OR_RETURN(ImageF mask,
                        ImageF::Create(memory_manager, box_downsample.xsize(),
                                       box_downsample.ysize()));
   CreateMask(box_downsample, mask);
+  box_downsample = ImageF();
 
   JXL_RETURN_IF_ERROR(output->ShrinkTo(xsize2, ysize2));
 
@@ -711,12 +707,13 @@ Status DownsampleImage2_Iterative(const ImageF& orig, ImageF* output) {
   JXL_ASSIGN_OR_RETURN(ImageF weights2,
                        ImageF::Create(memory_manager, xsize2, ysize2));
   AntiUpsample(weights, &weights2);
+  // All weights are 1.0f, so weights is no longer needed after AntiUpsample.
+  weights = ImageF();
 
   const size_t num_it = 3;
   for (size_t it = 0; it < num_it; ++it) {
     UpsampleImage(down, &up);
     JXL_ASSIGN_OR_RETURN(corr, LinComb<float>(1, orig, -1, up));
-    JXL_RETURN_IF_ERROR(ElwiseMul(corr, weights, &corr));
     AntiUpsample(corr, &corr2);
     JXL_RETURN_IF_ERROR(ElwiseDiv(corr2, weights2, &corr2));
 
@@ -747,25 +744,6 @@ Status DownsampleImage2_Iterative(Image3F* opsin) {
                       DivCeil(opsin->ysize(), 2) + kBlockDim));
   JXL_RETURN_IF_ERROR(downsampled.ShrinkTo(downsampled.xsize() - kBlockDim,
                                            downsampled.ysize() - kBlockDim));
-
-  JXL_ASSIGN_OR_RETURN(
-      Image3F rgb,
-      Image3F::Create(memory_manager, opsin->xsize(), opsin->ysize()));
-  OpsinParams opsin_params;  // TODO(user): use the ones that are actually used
-  opsin_params.Init(kDefaultIntensityTarget);
-  JXL_RETURN_IF_ERROR(
-      OpsinToLinear(*opsin, Rect(rgb), nullptr, &rgb, opsin_params));
-
-  JXL_ASSIGN_OR_RETURN(
-      ImageF mask,
-      ImageF::Create(memory_manager, opsin->xsize(), opsin->ysize()));
-  ButteraugliParams butter_params;
-  JXL_ASSIGN_OR_RETURN(std::unique_ptr<ButteraugliComparator> butter,
-                       ButteraugliComparator::Make(rgb, butter_params));
-  JXL_RETURN_IF_ERROR(butter->Mask(&mask));
-  JXL_ASSIGN_OR_RETURN(
-      ImageF mask_fuzzy,
-      ImageF::Create(memory_manager, opsin->xsize(), opsin->ysize()));
 
   for (size_t c = 0; c < 3; c++) {
     JXL_RETURN_IF_ERROR(
@@ -1023,9 +1001,9 @@ Status ComputeARHeuristics(const FrameHeader& frame_header,
 Status LossyFrameHeuristics(const FrameHeader& frame_header,
                             PassesEncoderState* enc_state,
                             ModularFrameEncoder* modular_frame_encoder,
-                            const Image3F* linear, Image3F* opsin,
-                            const Rect& rect, const JxlCmsInterface& cms,
-                            ThreadPool* pool, AuxOut* aux_out) {
+                            Image3F* linear, Image3F* opsin, const Rect& rect,
+                            const JxlCmsInterface& cms, ThreadPool* pool,
+                            AuxOut* aux_out) {
   const CompressParams& cparams = enc_state->cparams;
   const bool streaming_mode = enc_state->streaming_mode;
   const bool initialize_global_state = enc_state->initialize_global_state;
@@ -1086,8 +1064,6 @@ Status LossyFrameHeuristics(const FrameHeader& frame_header,
   //
   // output: Gaborished XYB, CfL, ACS, raw quant field, EPF control field.
 
-  AcStrategyHeuristics acs_heuristics(memory_manager, cparams);
-  CfLHeuristics cfl_heuristics(memory_manager);
   ImageF initial_quant_field;
   ImageF initial_quant_masking;
 
@@ -1107,7 +1083,8 @@ Status LossyFrameHeuristics(const FrameHeader& frame_header,
     FillImage(q, &initial_quant_field);
     float masking = 1.0f / (q + 0.001f);
     FillImage(masking, &initial_quant_masking);
-    if (cparams.disable_perceptual_optimizations) {
+    if (cparams.disable_perceptual_optimizations &&
+        cparams.speed_tier < SpeedTier::kCheetah) {
       JXL_ASSIGN_OR_RETURN(
           initial_quant_masking1x1,
           ImageF::Create(memory_manager, frame_dim.xsize, frame_dim.ysize));
@@ -1148,64 +1125,84 @@ Status LossyFrameHeuristics(const FrameHeader& frame_header,
         memory_manager, cparams, modular_frame_encoder, &matrices));
   }
 
-  JXL_RETURN_IF_ERROR(cfl_heuristics.Init(rect));
-  JXL_RETURN_IF_ERROR(acs_heuristics.Init(*opsin, rect, initial_quant_field,
-                                          initial_quant_masking,
-                                          initial_quant_masking1x1, &matrices));
-
-  auto process_tile = [&](const uint32_t tid, const size_t thread) -> Status {
-    size_t n_enc_tiles = DivCeil(frame_dim.xsize_blocks, kEncTileDimInBlocks);
-    size_t tx = tid % n_enc_tiles;
-    size_t ty = tid / n_enc_tiles;
-    size_t by0 = ty * kEncTileDimInBlocks;
-    size_t by1 =
-        std::min((ty + 1) * kEncTileDimInBlocks, frame_dim.ysize_blocks);
-    size_t bx0 = tx * kEncTileDimInBlocks;
-    size_t bx1 =
-        std::min((tx + 1) * kEncTileDimInBlocks, frame_dim.xsize_blocks);
-    Rect r(bx0, by0, bx1 - bx0, by1 - by0);
-
-    // For speeds up to Wombat, we only compute the color correlation map
-    // once we know the transform type and the quantization map.
-    if (cparams.speed_tier <= SpeedTier::kSquirrel) {
-      JXL_RETURN_IF_ERROR(cfl_heuristics.ComputeTile(
-          r, *opsin, rect, matrices,
-          /*ac_strategy=*/nullptr,
-          /*raw_quant_field=*/nullptr,
-          /*quantizer=*/nullptr, /*fast=*/false, thread, &cmap));
+  // Scope ACS and CfL heuristics so their per-thread scratch buffers are freed
+  // before FindBestQuantizer runs Butteraugli.
+  {
+    AcStrategyHeuristics acs_heuristics(memory_manager, cparams);
+    CfLHeuristics cfl_heuristics(memory_manager);
+    const bool use_cfl = cparams.speed_tier <= SpeedTier::kHare;
+    if (use_cfl) {
+      JXL_RETURN_IF_ERROR(cfl_heuristics.Init(rect));
     }
+    JXL_RETURN_IF_ERROR(acs_heuristics.Init(*opsin, rect, initial_quant_field,
+                                            initial_quant_masking,
+                                            initial_quant_masking1x1,
+                                            &matrices));
 
-    // Choose block sizes.
+    auto process_tile = [&](const uint32_t tid, const size_t thread) -> Status {
+      size_t n_enc_tiles = DivCeil(frame_dim.xsize_blocks, kEncTileDimInBlocks);
+      size_t tx = tid % n_enc_tiles;
+      size_t ty = tid / n_enc_tiles;
+      size_t by0 = ty * kEncTileDimInBlocks;
+      size_t by1 =
+          std::min((ty + 1) * kEncTileDimInBlocks, frame_dim.ysize_blocks);
+      size_t bx0 = tx * kEncTileDimInBlocks;
+      size_t bx1 =
+          std::min((tx + 1) * kEncTileDimInBlocks, frame_dim.xsize_blocks);
+      Rect r(bx0, by0, bx1 - bx0, by1 - by0);
+
+      // For speeds up to Wombat, we only compute the color correlation map
+      // once we know the transform type and the quantization map.
+      if (cparams.speed_tier <= SpeedTier::kSquirrel) {
+        JXL_RETURN_IF_ERROR(cfl_heuristics.ComputeTile(
+            r, *opsin, rect, matrices,
+            /*ac_strategy=*/nullptr,
+            /*raw_quant_field=*/nullptr,
+            /*quantizer=*/nullptr, /*fast=*/false, thread, &cmap));
+      }
+
+      // Choose block sizes.
+      JXL_RETURN_IF_ERROR(
+          acs_heuristics.ProcessRect(r, cmap, &ac_strategy, thread));
+
+      // Always set the initial quant field, so we can compute the CfL map with
+      // more accuracy. The initial quant field might change in slower modes,
+      // but adjusting the quant field with butteraugli when all the other
+      // encoding parameters are fixed is likely a more reliable choice anyway.
+      JXL_RETURN_IF_ERROR(AdjustQuantField(
+          ac_strategy, r, cparams.butteraugli_distance, &initial_quant_field));
+      quantizer.SetQuantFieldRect(initial_quant_field, r, &raw_quant_field);
+
+      // Compute a non-default CfL map if we are at Hare speed, or slower.
+      if (use_cfl) {
+        JXL_RETURN_IF_ERROR(cfl_heuristics.ComputeTile(
+            r, *opsin, rect, matrices, &ac_strategy, &raw_quant_field,
+            &quantizer, /*fast=*/cparams.speed_tier >= SpeedTier::kWombat,
+            thread, &cmap));
+      }
+      return true;
+    };
+    size_t num_tiles = DivCeil(frame_dim.xsize_blocks, kEncTileDimInBlocks) *
+                       DivCeil(frame_dim.ysize_blocks, kEncTileDimInBlocks);
+    const auto prepare = [&](const size_t num_threads) -> Status {
+      JXL_RETURN_IF_ERROR(acs_heuristics.PrepareForThreads(num_threads));
+      if (use_cfl) {
+        JXL_RETURN_IF_ERROR(cfl_heuristics.PrepareForThreads(num_threads));
+      }
+      return true;
+    };
     JXL_RETURN_IF_ERROR(
-        acs_heuristics.ProcessRect(r, cmap, &ac_strategy, thread));
+        RunOnPool(pool, 0, num_tiles, prepare, process_tile, "Enc Heuristics"));
 
-    // Always set the initial quant field, so we can compute the CfL map with
-    // more accuracy. The initial quant field might change in slower modes, but
-    // adjusting the quant field with butteraugli when all the other encoding
-    // parameters are fixed is likely a more reliable choice anyway.
-    JXL_RETURN_IF_ERROR(AdjustQuantField(
-        ac_strategy, r, cparams.butteraugli_distance, &initial_quant_field));
-    quantizer.SetQuantFieldRect(initial_quant_field, r, &raw_quant_field);
-
-    // Compute a non-default CfL map if we are at Hare speed, or slower.
-    if (cparams.speed_tier <= SpeedTier::kHare) {
-      JXL_RETURN_IF_ERROR(cfl_heuristics.ComputeTile(
-          r, *opsin, rect, matrices, &ac_strategy, &raw_quant_field, &quantizer,
-          /*fast=*/cparams.speed_tier >= SpeedTier::kWombat, thread, &cmap));
-    }
-    return true;
-  };
-  size_t num_tiles = DivCeil(frame_dim.xsize_blocks, kEncTileDimInBlocks) *
-                     DivCeil(frame_dim.ysize_blocks, kEncTileDimInBlocks);
-  const auto prepare = [&](const size_t num_threads) -> Status {
-    JXL_RETURN_IF_ERROR(acs_heuristics.PrepareForThreads(num_threads));
-    JXL_RETURN_IF_ERROR(cfl_heuristics.PrepareForThreads(num_threads));
-    return true;
-  };
-  JXL_RETURN_IF_ERROR(
-      RunOnPool(pool, 0, num_tiles, prepare, process_tile, "Enc Heuristics"));
-
-  JXL_RETURN_IF_ERROR(acs_heuristics.Finalize(frame_dim, ac_strategy, aux_out));
+    JXL_RETURN_IF_ERROR(
+        acs_heuristics.Finalize(frame_dim, ac_strategy, aux_out));
+  }
+  initial_quant_masking = ImageF();
+  if (cparams.butteraugli_distance < kMinButteraugliForDynamicAR ||
+      cparams.speed_tier > SpeedTier::kWombat ||
+      frame_header.loop_filter.epf_iters == 0) {
+    initial_quant_masking1x1 = ImageF();
+  }
 
   // Refine quantization levels.
   if (!streaming_mode && !cparams.disable_perceptual_optimizations) {

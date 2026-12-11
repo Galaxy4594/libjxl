@@ -94,38 +94,23 @@ class SymbolCostEstimator {
   std::vector<float> add_symbol_cost_;
 };
 
-std::vector<std::vector<Token>> ApplyLZ77_RLE(
-    const HistogramParams& params, size_t num_contexts,
-    const std::vector<std::vector<Token>>& tokens, const LZ77Params& lz77) {
-  std::vector<std::vector<Token>> tokens_lz77(tokens.size());
+bool ApplyLZ77_RLE(const HistogramParams& params, size_t num_contexts,
+                   std::vector<std::vector<Token>>& tokens,
+                   const LZ77Params& lz77) {
+  JXL_DASSERT(lz77.min_length >= 2);
   // TODO(veluca): tune heuristics here.
   SymbolCostEstimator sce(num_contexts, params.force_huffman, tokens, lz77);
   float bit_decrease = 0;
   size_t total_symbols = 0;
-  std::vector<float> sym_cost;
   HybridUintConfig uint_config;
+  // Pass 1: dry-run to compute bit_decrease without allocating a duplicate
+  // token buffer. Uses running prefix sum to match cumulative float rounding.
   for (size_t stream = 0; stream < tokens.size(); stream++) {
-    size_t distance_multiplier =
-        params.image_widths.size() > stream ? params.image_widths[stream] : 0;
     const auto& in = tokens[stream];
-    auto& out = tokens_lz77[stream];
     total_symbols += in.size();
-    // Cumulative sum of bit costs.
-    sym_cost.resize(in.size() + 1);
-    for (size_t i = 0; i < in.size(); i++) {
-      uint32_t tok, nbits, unused_bits;
-      uint_config.Encode(in[i].value, &tok, &nbits, &unused_bits);
-      sym_cost[i + 1] = sce.Bits(in[i].context, tok) + nbits + sym_cost[i];
-    }
-    out.reserve(in.size());
+    float cur_prefix = 0.0f;
     for (size_t i = 0; i < in.size(); i++) {
       size_t num_to_copy = 0;
-      size_t distance_symbol = 0;  // 1 for RLE.
-      if (distance_multiplier != 0) {
-        distance_symbol = 1;  // Special distance 1 if enabled.
-        JXL_DASSERT(kSpecialDistances[1][0] == 1);
-        JXL_DASSERT(kSpecialDistances[1][1] == 0);
-      }
       if (i > 0) {
         for (; i + num_to_copy < in.size(); num_to_copy++) {
           if (in[i + num_to_copy].value != in[i - 1].value) {
@@ -134,10 +119,74 @@ std::vector<std::vector<Token>> ApplyLZ77_RLE(
         }
       }
       if (num_to_copy == 0) {
-        out.push_back(in[i]);
+        uint32_t tok, nbits, unused_bits;
+        uint_config.Encode(in[i].value, &tok, &nbits, &unused_bits);
+        cur_prefix = sce.Bits(in[i].context, tok) + nbits + cur_prefix;
         continue;
       }
-      float cost = sym_cost[i + num_to_copy] - sym_cost[i];
+      float start_prefix = cur_prefix;
+      for (size_t j = 0; j < num_to_copy; j++) {
+        uint32_t tok, nbits, unused_bits;
+        uint_config.Encode(in[i + j].value, &tok, &nbits, &unused_bits);
+        cur_prefix = sce.Bits(in[i + j].context, tok) + nbits + cur_prefix;
+      }
+      float cost = cur_prefix - start_prefix;
+      // This subtraction might overflow, but that's OK.
+      size_t lz77_len = num_to_copy - lz77.min_length;
+      float lz77_cost = num_to_copy >= lz77.min_length
+                            ? CeilLog2Nonzero(lz77_len + 1) + 1
+                            : 0;
+      if (num_to_copy >= lz77.min_length && cost > lz77_cost) {
+        bit_decrease += cost - lz77_cost;
+      }
+      i += num_to_copy - 1;
+    }
+  }
+
+  if (bit_decrease <= total_symbols * 0.2 + 16) {
+    return false;
+  }
+
+  // Pass 2: rewrite each stream in-place (each replaced run of >= min_length
+  // >= 2 tokens emits 2 tokens, so write_pos <= i always holds).
+  for (size_t stream = 0; stream < tokens.size(); stream++) {
+    size_t distance_multiplier =
+        params.image_widths.size() > stream ? params.image_widths[stream] : 0;
+    size_t distance_symbol = 0;  // 1 for RLE.
+    if (distance_multiplier != 0) {
+      distance_symbol = 1;  // Special distance 1 if enabled.
+      JXL_DASSERT(kSpecialDistances[1][0] == 1);
+      JXL_DASSERT(kSpecialDistances[1][1] == 0);
+    }
+    auto& in = tokens[stream];
+    const size_t n = in.size();
+    size_t write_pos = 0;
+    uint32_t prev_val = 0;
+    float cur_prefix = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+      size_t num_to_copy = 0;
+      if (i > 0) {
+        for (; i + num_to_copy < n; num_to_copy++) {
+          if (in[i + num_to_copy].value != prev_val) {
+            break;
+          }
+        }
+      }
+      if (num_to_copy == 0) {
+        uint32_t tok, nbits, unused_bits;
+        uint_config.Encode(in[i].value, &tok, &nbits, &unused_bits);
+        cur_prefix = sce.Bits(in[i].context, tok) + nbits + cur_prefix;
+        prev_val = in[i].value;
+        in[write_pos++] = in[i];
+        continue;
+      }
+      float start_prefix = cur_prefix;
+      for (size_t j = 0; j < num_to_copy; j++) {
+        uint32_t tok, nbits, unused_bits;
+        uint_config.Encode(in[i + j].value, &tok, &nbits, &unused_bits);
+        cur_prefix = sce.Bits(in[i + j].context, tok) + nbits + cur_prefix;
+      }
+      float cost = cur_prefix - start_prefix;
       // This subtraction might overflow, but that's OK.
       size_t lz77_len = num_to_copy - lz77.min_length;
       float lz77_cost = num_to_copy >= lz77.min_length
@@ -145,27 +194,26 @@ std::vector<std::vector<Token>> ApplyLZ77_RLE(
                             : 0;
       if (num_to_copy < lz77.min_length || cost <= lz77_cost) {
         for (size_t j = 0; j < num_to_copy; j++) {
-          out.push_back(in[i + j]);
+          in[write_pos++] = in[i + j];
         }
         i += num_to_copy - 1;
         continue;
       }
+      uint32_t ctx = in[i].context;
       // Output the LZ77 length
-      out.emplace_back(in[i].context, static_cast<uint32_t>(lz77_len));
-      out.back().is_lz77_length = true;
+      in[write_pos] = Token(ctx, static_cast<uint32_t>(lz77_len));
+      in[write_pos].is_lz77_length = true;
+      write_pos++;
       i += num_to_copy - 1;
-      bit_decrease += cost - lz77_cost;
       // Output the LZ77 copy distance.
-      out.emplace_back(
-          static_cast<uint32_t>(lz77.nonserialized_distance_context),
-          static_cast<uint32_t>(distance_symbol));
+      in[write_pos++] =
+          Token(static_cast<uint32_t>(lz77.nonserialized_distance_context),
+                static_cast<uint32_t>(distance_symbol));
     }
+    in.resize(write_pos);
+    in.shrink_to_fit();
   }
-
-  if (bit_decrease > total_symbols * 0.2 + 16) {
-    return tokens_lz77;
-  }
-  return {};
+  return true;
 }
 
 
@@ -628,6 +676,9 @@ std::vector<std::vector<Token>> ApplyLZ77_LZ77(
       }
       pos += len - 1;
     }
+    if (out.capacity() > out.size() + out.size() / 4) {
+      out.shrink_to_fit();
+    }
   }
 
   // Return LZ77 streams only if net bit savings justify overhead
@@ -638,25 +689,25 @@ std::vector<std::vector<Token>> ApplyLZ77_LZ77(
 }
 
 template <uint32_t kMaxChainLength>
-std::vector<std::vector<Token>> ApplyLZ77_Optimal(
-    const HistogramParams& params, size_t num_contexts,
-    const std::vector<std::vector<Token>>& tokens, const LZ77Params& lz77) {
+bool ApplyLZ77_Optimal(const HistogramParams& params, size_t num_contexts,
+                       std::vector<std::vector<Token>>& tokens,
+                       const LZ77Params& lz77) {
   std::vector<std::vector<Token>> tokens_for_cost_estimate =
       ApplyLZ77_LZ77(params, num_contexts, tokens, lz77);
   // If greedy-LZ77 does not give better compression than no-lz77, no reason to
   // run the optimal matching.
-  if (tokens_for_cost_estimate.empty()) return {};
+  if (tokens_for_cost_estimate.empty()) return false;
   SymbolCostEstimator sce(num_contexts + 1, params.force_huffman,
                           tokens_for_cost_estimate, lz77);
-  std::vector<std::vector<Token>> tokens_lz77(tokens.size());
+  tokens_for_cost_estimate.clear();
+  tokens_for_cost_estimate.shrink_to_fit();
   HybridUintConfig uint_config;
   std::vector<float> sym_cost;
   std::vector<uint32_t> dist_symbols;
   for (size_t stream = 0; stream < tokens.size(); stream++) {
     size_t distance_multiplier =
         params.image_widths.size() > stream ? params.image_widths[stream] : 0;
-    const auto& in = tokens[stream];
-    auto& out = tokens_lz77[stream];
+    auto& in = tokens[stream];
     // Cumulative sum of bit costs.
     sym_cost.resize(in.size() + 1);
     for (size_t i = 0; i < in.size(); i++) {
@@ -665,7 +716,6 @@ std::vector<std::vector<Token>> ApplyLZ77_Optimal(
       sym_cost[i + 1] = sce.Bits(in[i].context, tok) + nbits + sym_cost[i];
     }
 
-    out.reserve(in.size());
     size_t max_distance = in.size();
     size_t min_length = lz77.min_length;
     JXL_DASSERT(min_length >= 3);
@@ -677,9 +727,6 @@ std::vector<std::vector<Token>> ApplyLZ77_Optimal(
       window_size <<= 1;
     }
 
-    HashChain<kMaxChainLength> chain(in.data(), in.size(), window_size, min_length, max_length,
-                    distance_multiplier);
-
     struct MatchInfo {
       uint32_t len;
       uint32_t dist_symbol;
@@ -690,68 +737,76 @@ std::vector<std::vector<Token>> ApplyLZ77_Optimal(
     std::vector<MatchInfo> prefix_costs(in.size() + 1);
     prefix_costs[0].total_cost = 0;
 
-    size_t rle_length = 0;
-    size_t skip_lz77 = 0;
-    for (size_t i = 0; i < in.size(); i++) {
-      chain.Update(i);
-      float lit_cost =
-          prefix_costs[i].total_cost + sym_cost[i + 1] - sym_cost[i];
-      if (prefix_costs[i + 1].total_cost > lit_cost) {
-        prefix_costs[i + 1].dist_symbol = 0;
-        prefix_costs[i + 1].len = 1;
-        prefix_costs[i + 1].ctx = in[i].context;
-        prefix_costs[i + 1].total_cost = lit_cost;
-      }
-      if (skip_lz77 > 0) {
-        skip_lz77--;
-        continue;
-      }
-      dist_symbols.clear();
-      chain.FindMatches(i, max_distance,
-                        [&dist_symbols](size_t len, size_t dist_symbol) {
-                          if (dist_symbols.size() <= len) {
-                            dist_symbols.resize(len + 1, dist_symbol);
-                          }
-                          if (dist_symbol < dist_symbols[len]) {
-                            dist_symbols[len] = dist_symbol;
-                          }
-                        });
-      if (dist_symbols.size() <= min_length) continue;
-      {
-        size_t best_cost = dist_symbols.back();
-        for (size_t j = dist_symbols.size() - 1; j >= min_length; j--) {
-          if (dist_symbols[j] < best_cost) {
-            best_cost = dist_symbols[j];
+    {
+      HashChain<kMaxChainLength> chain(in.data(), in.size(), window_size,
+                                       min_length, max_length,
+                                       distance_multiplier);
+
+      size_t rle_length = 0;
+      size_t skip_lz77 = 0;
+      for (size_t i = 0; i < in.size(); i++) {
+        chain.Update(i);
+        float lit_cost =
+            prefix_costs[i].total_cost + sym_cost[i + 1] - sym_cost[i];
+        if (prefix_costs[i + 1].total_cost > lit_cost) {
+          prefix_costs[i + 1].dist_symbol = 0;
+          prefix_costs[i + 1].len = 1;
+          prefix_costs[i + 1].ctx = in[i].context;
+          prefix_costs[i + 1].total_cost = lit_cost;
+        }
+        if (skip_lz77 > 0) {
+          skip_lz77--;
+          continue;
+        }
+        dist_symbols.clear();
+        chain.FindMatches(i, max_distance,
+                          [&dist_symbols](size_t len, size_t dist_symbol) {
+                            if (dist_symbols.size() <= len) {
+                              dist_symbols.resize(len + 1, dist_symbol);
+                            }
+                            if (dist_symbol < dist_symbols[len]) {
+                              dist_symbols[len] = dist_symbol;
+                            }
+                          });
+        if (dist_symbols.size() <= min_length) continue;
+        {
+          size_t best_cost = dist_symbols.back();
+          for (size_t j = dist_symbols.size() - 1; j >= min_length; j--) {
+            if (dist_symbols[j] < best_cost) {
+              best_cost = dist_symbols[j];
+            }
+            dist_symbols[j] = best_cost;
           }
-          dist_symbols[j] = best_cost;
         }
-      }
-      for (size_t j = min_length; j < dist_symbols.size(); j++) {
-        // Cost model that uses results from lazy LZ77.
-        float lz77_cost = sce.LenCost(in[i].context, j - min_length, lz77) +
-                          sce.DistCost(dist_symbols[j], lz77);
-        float cost = prefix_costs[i].total_cost + lz77_cost;
-        if (prefix_costs[i + j].total_cost > cost) {
-          prefix_costs[i + j].len = j;
-          prefix_costs[i + j].dist_symbol = dist_symbols[j] + 1;
-          prefix_costs[i + j].ctx = in[i].context;
-          prefix_costs[i + j].total_cost = cost;
+        for (size_t j = min_length; j < dist_symbols.size(); j++) {
+          // Cost model that uses results from lazy LZ77.
+          float lz77_cost = sce.LenCost(in[i].context, j - min_length, lz77) +
+                            sce.DistCost(dist_symbols[j], lz77);
+          float cost = prefix_costs[i].total_cost + lz77_cost;
+          if (prefix_costs[i + j].total_cost > cost) {
+            prefix_costs[i + j].len = j;
+            prefix_costs[i + j].dist_symbol = dist_symbols[j] + 1;
+            prefix_costs[i + j].ctx = in[i].context;
+            prefix_costs[i + j].total_cost = cost;
+          }
         }
-      }
-      // We are in a RLE sequence: skip all the symbols except the first 8 and
-      // the last 8. This avoid quadratic costs for sequences with long runs of
-      // the same symbol.
-      if ((dist_symbols.back() == 0 && distance_multiplier == 0) ||
-          (dist_symbols.back() == 1 && distance_multiplier != 0)) {
-        rle_length++;
-      } else {
-        rle_length = 0;
-      }
-      if (rle_length >= 8 && dist_symbols.size() > 9) {
-        skip_lz77 = dist_symbols.size() - 10;
-        rle_length = 0;
+        // We are in a RLE sequence: skip all the symbols except the first 8 and
+        // the last 8. This avoid quadratic costs for sequences with long runs
+        // of the same symbol.
+        if ((dist_symbols.back() == 0 && distance_multiplier == 0) ||
+            (dist_symbols.back() == 1 && distance_multiplier != 0)) {
+          rle_length++;
+        } else {
+          rle_length = 0;
+        }
+        if (rle_length >= 8 && dist_symbols.size() > 9) {
+          skip_lz77 = dist_symbols.size() - 10;
+          rle_length = 0;
+        }
       }
     }
+    std::vector<Token> out;
+    out.reserve(in.size());
     size_t pos = in.size();
     while (pos > 0) {
       bool is_lz77_length = prefix_costs[pos].dist_symbol != 0;
@@ -770,38 +825,55 @@ std::vector<std::vector<Token>> ApplyLZ77_Optimal(
       pos -= prefix_costs[pos].len;
     }
     if (!out.empty()) std::reverse(out.begin(), out.end());
+    out.shrink_to_fit();
+    in.swap(out);
   }
-  return tokens_lz77;
+  return true;
 }
 
 }  // namespace
 
-std::vector<std::vector<Token>> ApplyLZ77(
-    const HistogramParams& params, size_t num_contexts,
-    const std::vector<std::vector<Token>>& tokens, const LZ77Params& lz77) {
+bool ApplyLZ77(const HistogramParams& params, size_t num_contexts,
+               std::vector<std::vector<Token>>& tokens,
+               const LZ77Params& lz77) {
+  auto apply_greedy = [&](std::vector<std::vector<Token>> result) -> bool {
+    if (result.empty()) return false;
+    tokens = std::move(result);
+    return true;
+  };
   switch (params.lz77_method) {
     case HistogramParams::LZ77Method::kRLE:
       return ApplyLZ77_RLE(params, num_contexts, tokens, lz77);
     case HistogramParams::LZ77Method::kLZ77b1w3f:
-      return ApplyLZ77_LZ77<1, 3, false>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<1, 3, false>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b3w3f:
-      return ApplyLZ77_LZ77<3, 3, false>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<3, 3, false>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b7w3f:
-      return ApplyLZ77_LZ77<7, 3, false>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<7, 3, false>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b15w3f:
-      return ApplyLZ77_LZ77<15, 3, false>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<15, 3, false>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b31w3f:
-      return ApplyLZ77_LZ77<31, 3, false>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<31, 3, false>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b1w3t:
-      return ApplyLZ77_LZ77<1, 3, true>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<1, 3, true>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b3w3t:
-      return ApplyLZ77_LZ77<3, 3, true>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<3, 3, true>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b7w3t:
-      return ApplyLZ77_LZ77<7, 3, true>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<7, 3, true>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b15w3t:
-      return ApplyLZ77_LZ77<15, 3, true>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<15, 3, true>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kLZ77b31w3t:
-      return ApplyLZ77_LZ77<31, 3, true>(params, num_contexts, tokens, lz77);
+      return apply_greedy(
+          ApplyLZ77_LZ77<31, 3, true>(params, num_contexts, tokens, lz77));
     case HistogramParams::LZ77Method::kOptc1:
       return ApplyLZ77_Optimal<1>(params, num_contexts, tokens, lz77);
     case HistogramParams::LZ77Method::kOptc3:
@@ -811,7 +883,7 @@ std::vector<std::vector<Token>> ApplyLZ77(
     case HistogramParams::LZ77Method::kOptc256:
       return ApplyLZ77_Optimal<256>(params, num_contexts, tokens, lz77);
     default:
-      return {};
+      return false;
   }
 }
 

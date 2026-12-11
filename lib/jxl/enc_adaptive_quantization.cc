@@ -917,6 +917,10 @@ StatusOr<ImageBundle> RoundtripImage(const FrameHeader& frame_header,
   JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, num_groups, allocate_storage,
                                 process_group, "AQ loop"));
 
+  // Free quantized coefficients immediately after roundtrip decoding so they
+  // do not overlap with Butteraugli comparison buffers.
+  enc_state->coeffs.clear();
+
   // Ensure we don't create any new special frames.
   enc_state->special_frames.resize(num_special_frames);
 
@@ -926,9 +930,9 @@ StatusOr<ImageBundle> RoundtripImage(const FrameHeader& frame_header,
 constexpr int kDefaultButteraugliIters = 2;
 constexpr int kMaxButteraugliIters = 4;
 
-Status FindBestQuantization(const FrameHeader& frame_header,
-                            const Image3F& linear, const Image3F& opsin,
-                            ImageF& quant_field, PassesEncoderState* enc_state,
+Status FindBestQuantization(const FrameHeader& frame_header, Image3F* linear,
+                            const Image3F& opsin, ImageF& quant_field,
+                            PassesEncoderState* enc_state,
                             const JxlCmsInterface& cms, ThreadPool* pool,
                             AuxOut* aux_out) {
   const CompressParams& cparams = enc_state->cparams;
@@ -952,7 +956,10 @@ Status FindBestQuantization(const FrameHeader& frame_header,
           ? frame_header.nonserialized_metadata->m.IntensityTarget()
           : 80.f;
   JxlButteraugliComparator comparator(params, cms);
-  JXL_RETURN_IF_ERROR(comparator.SetLinearReferenceImage(linear));
+  JXL_RETURN_IF_ERROR(comparator.SetLinearReferenceImage(*linear));
+  // Reference image has been converted into comparator state; free it before
+  // running the iterative Butteraugli loop.
+  *linear = Image3F();
   bool lower_is_better =
       (comparator.GoodQualityScore() < comparator.BadQualityScore());
   const float initial_quant_dc = InitialQuantDC(butteraugli_target);
@@ -997,6 +1004,13 @@ Status FindBestQuantization(const FrameHeader& frame_header,
     JXL_ASSIGN_OR_RETURN(
         ImageBundle dec_linear,
         RoundtripImage(frame_header, opsin, enc_state, cms, pool));
+    // Transform dec_linear to LinearSRGB in-place so CompareWith does not
+    // allocate a full copy in TransformIfNeeded.
+    if (!(JXL_DEBUG_ADAPTIVE_QUANTIZATION && WantDebugOutput(cparams)) &&
+        !dec_linear.HasBlack()) {
+      JXL_RETURN_IF_ERROR(dec_linear.TransformTo(
+          ColorEncoding::LinearSRGB(dec_linear.IsGray()), cms, pool));
+    }
     float score;
     ImageF diffmap;
     JXL_RETURN_IF_ERROR(comparator.CompareWith(dec_linear, &diffmap, &score));
@@ -1272,7 +1286,7 @@ StatusOr<ImageF> InitialQuantField(const float butteraugli_target,
       butteraugli_target, opsin, rect, quant_ac * rescale, pool, mask, mask1x1);
 }
 
-Status FindBestQuantizer(const FrameHeader& frame_header, const Image3F* linear,
+Status FindBestQuantizer(const FrameHeader& frame_header, Image3F* linear,
                          const Image3F& opsin, ImageF& quant_field,
                          PassesEncoderState* enc_state,
                          const JxlCmsInterface& cms, ThreadPool* pool,
@@ -1283,7 +1297,7 @@ Status FindBestQuantizer(const FrameHeader& frame_header, const Image3F* linear,
         frame_header, opsin, quant_field, enc_state, cms, pool, aux_out));
   } else if (linear && cparams.speed_tier <= SpeedTier::kKitten) {
     // Normal encoding to a butteraugli score.
-    JXL_RETURN_IF_ERROR(FindBestQuantization(frame_header, *linear, opsin,
+    JXL_RETURN_IF_ERROR(FindBestQuantization(frame_header, linear, opsin,
                                              quant_field, enc_state, cms, pool,
                                              aux_out));
   }

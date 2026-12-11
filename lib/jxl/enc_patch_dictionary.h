@@ -33,12 +33,21 @@ enum class LayerType : uint8_t;
 constexpr size_t kMaxPatchSize = 32;
 
 struct QuantizedPatch {
-  size_t xsize;
-  size_t ysize;
-  QuantizedPatch() {
+  size_t xsize = 0;
+  size_t ysize = 0;
+  QuantizedPatch() = default;
+  void ResizePixels(size_t xs, size_t ys) {
+    xsize = xs;
+    ysize = ys;
     for (size_t i = 0; i < 3; i++) {
-      pixels[i].resize(kMaxPatchSize * kMaxPatchSize);
-      fpixels[i].resize(kMaxPatchSize * kMaxPatchSize);
+      pixels[i].resize(xs * ys);
+    }
+  }
+  void ResizeFPixels(size_t xs, size_t ys) {
+    xsize = xs;
+    ysize = ys;
+    for (size_t i = 0; i < 3; i++) {
+      fpixels[i].resize(xs * ys);
     }
   }
   std::vector<int8_t> pixels[3] = {};

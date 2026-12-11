@@ -273,7 +273,10 @@ class JxlEncoderChunkedFrameAdapter {
 
   bool StreamingInput() const { return has_input_source_; }
 
+  void SetKeepBuffers(bool keep) { keep_buffers_ = keep; }
+
   void ReleaseBuffers() {
+    if (keep_buffers_) return;
     channels_.clear();
     channels_.shrink_to_fit();
     has_input_source_ = false;
@@ -315,6 +318,7 @@ class JxlEncoderChunkedFrameAdapter {
 
   JxlChunkedFrameInputSource input_source_ = {};
   bool has_input_source_ = false;
+  bool keep_buffers_ = false;
   std::unique_ptr<jpeg::JPEGData> jpeg_data_;
   struct Channel {
     const uint8_t* buffer_ = nullptr;

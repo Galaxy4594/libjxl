@@ -659,6 +659,7 @@ void TreeSamples::PrepareForSamples(size_t extra_num_samples) {
     p.reserve(p.size() + extra_num_samples);
   }
   size_t total_num_samples = extra_num_samples + sample_counts.size();
+  sample_counts.reserve(total_num_samples);
   size_t next_size = CeilLog2Nonzero(total_num_samples * 3 / 2);
   InitTable(next_size);
 }
