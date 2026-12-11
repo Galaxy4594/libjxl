@@ -1637,9 +1637,26 @@ Status ModularFrameEncoder::AddVarDCTDC(const FrameHeader& frame_header,
   stream_options_[stream_id].histogram_params =
       stream_options_[0].histogram_params;
 
-  JXL_ASSIGN_OR_RETURN(
-      stream_images_[stream_id],
-      Image::Create(memory_manager, r.xsize(), r.ysize(), 8, 3));
+  if (frame_header.chroma_subsampling.Is444()) {
+    JXL_ASSIGN_OR_RETURN(
+        stream_images_[stream_id],
+        Image::Create(memory_manager, r.xsize(), r.ysize(), 8, 3));
+  } else {
+    // Allocate each channel at its subsampled dimensions directly instead of
+    // creating full-size planes and reallocating via shrink().
+    JXL_ASSIGN_OR_RETURN(
+        stream_images_[stream_id],
+        Image::Create(memory_manager, r.xsize(), r.ysize(), 8, 0));
+    stream_images_[stream_id].channel.reserve(3);
+    for (size_t idx = 0; idx < 3; ++idx) {
+      const size_t c = idx < 2 ? idx ^ 1 : idx;
+      const size_t xs = r.xsize() >> frame_header.chroma_subsampling.HShift(c);
+      const size_t ys = r.ysize() >> frame_header.chroma_subsampling.VShift(c);
+      JXL_ASSIGN_OR_RETURN(Channel ch, Channel::Create(memory_manager, xs, ys));
+      ch.component = static_cast<int>(idx);
+      stream_images_[stream_id].channel.emplace_back(std::move(ch));
+    }
+  }
   const ColorCorrelation& color_correlation = enc_state->shared.cmap.base();
   if (nl_dc && stream_options_[stream_id].tree_kind ==
                    ModularOptions::TreeKind::kGradientFixedDC) {
@@ -1793,18 +1810,24 @@ Status ModularFrameEncoder::AddACMetadata(const Rect& r, size_t group_index,
   // YToX, YToB, ACS + QF, EPF
   Image& image = stream_images_[stream_id];
   JXL_ASSIGN_OR_RETURN(
-      image, Image::Create(memory_manager, r.xsize(), r.ysize(), 8, 4));
+      image, Image::Create(memory_manager, r.xsize(), r.ysize(), 8, 0));
+  image.channel.reserve(4);
   static_assert(kColorTileDimInBlocks == 8, "Color tile size changed");
   Rect cr(r.x0() >> 3, r.y0() >> 3, (r.xsize() + 7) >> 3, (r.ysize() + 7) >> 3);
   JXL_ASSIGN_OR_RETURN(
-      image.channel[0],
-      Channel::Create(memory_manager, cr.xsize(), cr.ysize(), 3, 3));
+      Channel ch0, Channel::Create(memory_manager, cr.xsize(), cr.ysize(), 3, 3));
+  image.channel.emplace_back(std::move(ch0));
   JXL_ASSIGN_OR_RETURN(
-      image.channel[1],
-      Channel::Create(memory_manager, cr.xsize(), cr.ysize(), 3, 3));
+      Channel ch1, Channel::Create(memory_manager, cr.xsize(), cr.ysize(), 3, 3));
+  image.channel.emplace_back(std::move(ch1));
   JXL_ASSIGN_OR_RETURN(
-      image.channel[2],
+      Channel ch2,
       Channel::Create(memory_manager, r.xsize() * r.ysize(), 2, 0, 0));
+  image.channel.emplace_back(std::move(ch2));
+  JXL_ASSIGN_OR_RETURN(
+      Channel ch3, Channel::Create(memory_manager, r.xsize(), r.ysize()));
+  ch3.component = 3;
+  image.channel.emplace_back(std::move(ch3));
   JXL_RETURN_IF_ERROR(ConvertPlaneAndClamp(cr, enc_state->shared.cmap.ytox_map,
                                            Rect(image.channel[0].plane),
                                            &image.channel[0].plane));

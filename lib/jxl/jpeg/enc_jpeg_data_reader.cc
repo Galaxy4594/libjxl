@@ -359,7 +359,7 @@ Status ProcessAPP(const uint8_t* data, const size_t len, size_t* pos,
   const uint8_t* app_str_start = data + *pos - 3;
   std::vector<uint8_t> app_str(app_str_start, app_str_start + marker_len + 1);
   *pos += marker_len - 2;
-  jpg->app_data.push_back(app_str);
+  jpg->app_data.push_back(std::move(app_str));
   return true;
 }
 
@@ -373,7 +373,7 @@ Status ProcessCOM(const uint8_t* data, const size_t len, size_t* pos,
   const uint8_t* com_str_start = data + *pos - 3;
   std::vector<uint8_t> com_str(com_str_start, com_str_start + marker_len + 1);
   *pos += marker_len - 2;
-  jpg->com_data.push_back(com_str);
+  jpg->com_data.push_back(std::move(com_str));
   return true;
 }
 

@@ -1090,6 +1090,8 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
       if (store_jpeg_metadata && !jpeg_metadata.empty()) {
         JXL_RETURN_IF_ERROR(
             AppendBoxWithContents(jxl::MakeBoxType("jbrd"), jpeg_metadata));
+        jpeg_metadata.clear();
+        jpeg_metadata.shrink_to_fit();
       }
     }
     wrote_bytes = true;
@@ -2504,7 +2506,33 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
           frame_settings->enc, JXL_ENC_ERR_JBRD,
           "JPEG bitstream reconstruction data cannot be encoded");
     }
-    frame_settings->enc->jpeg_metadata = jpeg_metadata;
+    frame_settings->enc->jpeg_metadata = std::move(jpeg_metadata);
+  }
+
+  // Release JPEG metadata and bitstream reconstruction fields that are no
+  // longer needed once color encoding, blobs, and jbrd have been extracted.
+  // Keep app_data vector length and APP14 (0xEE) payloads intact so
+  // SetColorTransformFromJpegData in MakeFrameHeader can still inspect Adobe
+  // APP14 markers using marker_order indexing.
+  jpeg_data->app_marker_type.clear();
+  jpeg_data->app_marker_type.shrink_to_fit();
+  jpeg_data->com_data.clear();
+  jpeg_data->com_data.shrink_to_fit();
+  jpeg_data->huffman_code.clear();
+  jpeg_data->huffman_code.shrink_to_fit();
+  jpeg_data->scan_info.clear();
+  jpeg_data->scan_info.shrink_to_fit();
+  jpeg_data->inter_marker_data.clear();
+  jpeg_data->inter_marker_data.shrink_to_fit();
+  jpeg_data->tail_data.clear();
+  jpeg_data->tail_data.shrink_to_fit();
+  jpeg_data->padding_bits.clear();
+  jpeg_data->padding_bits.shrink_to_fit();
+  for (auto& app : jpeg_data->app_data) {
+    if (app.empty() || app[0] != 0xEE) {
+      app.clear();
+      app.shrink_to_fit();
+    }
   }
 
   jxl::JxlEncoderChunkedFrameAdapter frame_data(

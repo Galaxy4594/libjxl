@@ -1219,8 +1219,15 @@ int main(int argc, char** argv) {
       output_processor.SetFinalizedPosition(0);
     }
     const double t0 = jxl::Now();
-    if (!EncodeImageJXL(params, ppf, jpeg_bytes,
-                        args.streaming_output ? nullptr : &compressed)) {
+    const bool release_input = (num_rep + 1 == args.num_reps);
+    const bool ok =
+        release_input
+            ? EncodeImageJXL(params, &ppf,
+                             jpeg_bytes != nullptr ? &image_data : nullptr,
+                             args.streaming_output ? nullptr : &compressed)
+            : EncodeImageJXL(params, ppf, jpeg_bytes,
+                             args.streaming_output ? nullptr : &compressed);
+    if (!ok) {
       fprintf(stderr, "EncodeImageJXL() failed.\n");
       return EXIT_FAILURE;
     }

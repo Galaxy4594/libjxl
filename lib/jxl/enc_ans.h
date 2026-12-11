@@ -136,6 +136,14 @@ StatusOr<size_t> BuildAndEncodeHistograms(
     EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
     AuxOut* aux_out);
 
+// Same as BuildAndEncodeHistograms, using pre-accumulated histograms for paths
+// without LZ77 or adaptive hybrid-uint selection.
+StatusOr<size_t> BuildAndEncodeHistogramsFromBuilder(
+    JxlMemoryManager* memory_manager, const HistogramParams& params,
+    std::vector<Histogram>& builder, size_t total_tokens,
+    EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
+    AuxOut* aux_out);
+
 // Write the tokens to a string.
 Status WriteTokens(const std::vector<Token>& tokens,
                    const EntropyEncodingData& codes, size_t context_offset,
@@ -156,6 +164,7 @@ extern template void EncodeUintConfigs(const std::vector<HybridUintConfig>&,
 // Globally set the option to create fuzzer-friendly ANS streams. Negatively
 // impacts compression. Not thread-safe.
 void SetANSFuzzerFriendly(bool ans_fuzzer_friendly);
+bool IsANSFuzzerFriendly();
 }  // namespace jxl
 
 #endif  // LIB_JXL_ENC_ANS_H_

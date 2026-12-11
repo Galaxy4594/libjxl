@@ -810,11 +810,104 @@ struct EncCache {
   Image3I num_nzeroes;
 };
 
+struct StreamingJpegAcState {
+  const jpeg::JPEGData* jpeg_data = nullptr;
+  std::vector<int32_t> scaled_qtable;
+  std::array<int, 3> jpeg_c_map = {};
+  std::array<size_t, 3> xsize_group = {};
+  std::vector<std::vector<Histogram>> pass_histograms;
+  std::vector<size_t> pass_total_tokens;
+  bool active() const { return jpeg_data != nullptr; }
+};
+
+void TranscodeJPEGGroup(
+    const jpeg::JPEGData& jpeg_data, const FrameHeader& frame_header,
+    PassesEncoderState* enc_state, const std::array<int, 3>& jpeg_c_map,
+    const std::vector<int32_t>& scaled_qtable, const uint32_t group_index,
+    std::vector<std::unique_ptr<ACImageT<int16_t>>>& group_coeffs) {
+  const PassesSharedState& shared = enc_state->shared;
+  const FrameDimensions& frame_dim = shared.frame_dim;
+  const size_t xsize_blocks = frame_dim.xsize_blocks;
+  const size_t ysize_blocks = frame_dim.ysize_blocks;
+  const size_t num_passes = group_coeffs.size();
+  const size_t gx = group_index % frame_dim.xsize_groups;
+  const size_t gy = group_index / frame_dim.xsize_groups;
+
+  auto jpeg_row = [&](size_t c, size_t y) {
+    return jpeg_data.components[jpeg_c_map[c]].coeffs.data() +
+           jpeg_data.components[jpeg_c_map[c]].width_in_blocks * kDCTBlockSize *
+               y;
+  };
+
+  for (size_t c : {1, 0, 2}) {
+    if (jpeg_data.components.size() == 1 && c != 1) continue;
+    size_t hshift = frame_header.chroma_subsampling.HShift(c);
+    size_t vshift = frame_header.chroma_subsampling.VShift(c);
+    const ImageSB& map = (c == 0 ? shared.cmap.ytox_map : shared.cmap.ytob_map);
+    int16_t* pass_coeffs[kMaxNumPasses];
+    for (size_t p = 0; p < num_passes; ++p) {
+      pass_coeffs[p] = group_coeffs[p]->PlaneRow(c, 0, 0).ptr16;
+    }
+    int16_t block[64];
+
+    for (size_t by = gy * kGroupDimInBlocks;
+         by < ysize_blocks && by < (gy + 1) * kGroupDimInBlocks; ++by) {
+      if ((by >> vshift) << vshift != by) continue;
+      const int16_t* JXL_RESTRICT inputjpeg = jpeg_row(c, by >> vshift);
+      const int16_t* JXL_RESTRICT inputjpegY = jpeg_row(1, by);
+      const int8_t* JXL_RESTRICT cm = map.ConstRow(by / kColorTileDimInBlocks);
+      for (size_t bx = gx * kGroupDimInBlocks;
+           bx < xsize_blocks && bx < (gx + 1) * kGroupDimInBlocks; ++bx) {
+        if ((bx >> hshift) << hshift != bx) continue;
+        size_t base = (bx >> hshift) * kDCTBlockSize;
+        if (c == 1 || !enc_state->cparams.force_cfl_jpeg_recompression ||
+            !frame_header.chroma_subsampling.Is444()) {
+          for (size_t y = 0; y < 8; y++) {
+            for (size_t x = 0; x < 8; x++) {
+              block[x * 8 + y] = inputjpeg[base + y * 8 + x];
+            }
+          }
+        } else {
+          const int32_t scale =
+              ColorCorrelation::RatioJPEG(cm[bx / kColorTileDimInBlocks]);
+
+          for (size_t y = 0; y < 8; y++) {
+            for (size_t x = 0; x < 8; x++) {
+              int coeffpos = y * 8 + x;
+              int Y = inputjpegY[kDCTBlockSize * bx + coeffpos];
+              int QChroma = inputjpeg[kDCTBlockSize * bx + coeffpos];
+              // Fixed-point multiply of CfL scale with quant table ratio
+              // first, and Y value second.
+              int coeff_scale =
+                  (scale * scaled_qtable[kDCTBlockSize * c + coeffpos] +
+                   (1 << (kCFLFixedPointPrecision - 1))) >>
+                  kCFLFixedPointPrecision;
+              int cfl_factor =
+                  (Y * coeff_scale + (1 << (kCFLFixedPointPrecision - 1))) >>
+                  kCFLFixedPointPrecision;
+              int QCR = QChroma - cfl_factor;
+              block[x * 8 + y] =
+                  static_cast<int16_t>(Clamp1(-32768, QCR, 32767));
+            }
+          }
+        }
+        enc_state->progressive_splitter.SplitACCoefficients(
+            block, AcStrategy::FromRawStrategy(AcStrategyType::DCT), bx, by,
+            pass_coeffs);
+        for (size_t p = 0; p < num_passes; ++p) {
+          pass_coeffs[p] += kDCTBlockSize;
+        }
+      }
+    }
+  }
+}
+
 Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
                                   const FrameHeader& frame_header,
                                   ThreadPool* pool,
                                   ModularFrameEncoder* enc_modular,
-                                  PassesEncoderState* enc_state) {
+                                  PassesEncoderState* enc_state,
+                                  StreamingJpegAcState* streaming_jpeg_ac) {
   PassesSharedState& shared = enc_state->shared;
   JxlMemoryManager* memory_manager = enc_state->memory_manager();
   const FrameDimensions& frame_dim = shared.frame_dim;
@@ -1098,9 +1191,10 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
                                 ThreadPool::NoInit, compute_dc_coeffs,
                                 "Compute DC coeffs"));
 
-  // Free DC storage immediately after DC groups are done.
+  // Free DC storage and EPF sharpness immediately after DC groups are done.
   shared.dc_storage = Image3F();
   shared.dc = nullptr;
+  shared.epf_sharpness = ImageB();
 
   const size_t num_passes = enc_state->progressive_splitter.GetNumPasses();
   enc_state->used_orders.resize(num_passes, 0);
@@ -1129,13 +1223,29 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
     }
   }
 
+  const bool use_streaming_ac =
+      streaming_jpeg_ac != nullptr &&
+      enc_state->cparams.speed_tier > SpeedTier::kTortoise &&
+      !IsANSFuzzerFriendly();
+
   std::vector<EncCache> group_caches;
   std::vector<std::vector<std::unique_ptr<ACImageT<int16_t>>>>
       thread_group_coeffs;
+  std::vector<std::vector<Token>> thread_tokens;
+  std::vector<std::vector<std::vector<Histogram>>> thread_histos;
+  std::vector<std::vector<size_t>> thread_total_tokens;
+  const size_t num_contexts = shared.block_ctx_map.NumACContexts();
+  const HybridUintConfig uint_config =
+      HistogramParams(enc_state->cparams.speed_tier, num_contexts).UintConfig();
 
   const auto tokenize_group_init = [&](const size_t num_threads) -> Status {
     group_caches.resize(num_threads);
     thread_group_coeffs.resize(num_threads);
+    if (use_streaming_ac) {
+      thread_tokens.resize(num_threads);
+      thread_histos.resize(num_threads);
+      thread_total_tokens.resize(num_threads);
+    }
     for (size_t t = 0; t < num_threads; ++t) {
       thread_group_coeffs[t].resize(num_passes);
       for (size_t p = 0; p < num_passes; ++p) {
@@ -1145,6 +1255,13 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
                                     xsize_group[1], xsize_group[2], 1));
         thread_group_coeffs[t][p]->ZeroFill();
       }
+      if (use_streaming_ac) {
+        thread_histos[t].resize(num_passes);
+        for (size_t p = 0; p < num_passes; ++p) {
+          thread_histos[t][p].resize(num_contexts);
+        }
+        thread_total_tokens[t].assign(num_passes, 0);
+      }
     }
     return true;
   };
@@ -1152,73 +1269,9 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
   const auto tokenize_group = [&](const uint32_t group_index,
                                   const size_t thread) -> Status {
     JXL_RETURN_IF_ERROR(group_caches[thread].InitOnce(memory_manager));
-    const size_t gx = group_index % frame_dim.xsize_groups;
-    const size_t gy = group_index / frame_dim.xsize_groups;
     const Rect rect = shared.frame_dim.BlockGroupRect(group_index);
-
-    for (size_t c : {1, 0, 2}) {
-      if (jpeg_data->components.size() == 1 && c != 1) continue;
-      size_t hshift = frame_header.chroma_subsampling.HShift(c);
-      size_t vshift = frame_header.chroma_subsampling.VShift(c);
-      ImageSB& map = (c == 0 ? shared.cmap.ytox_map : shared.cmap.ytob_map);
-      int16_t* pass_coeffs[kMaxNumPasses];
-      for (size_t p = 0; p < num_passes; ++p) {
-        pass_coeffs[p] =
-            thread_group_coeffs[thread][p]->PlaneRow(c, 0, 0).ptr16;
-      }
-      int16_t block[64];
-
-      for (size_t by = gy * kGroupDimInBlocks;
-           by < ysize_blocks && by < (gy + 1) * kGroupDimInBlocks; ++by) {
-        if ((by >> vshift) << vshift != by) continue;
-        const int16_t* JXL_RESTRICT inputjpeg = jpeg_row(c, by >> vshift);
-        const int16_t* JXL_RESTRICT inputjpegY = jpeg_row(1, by);
-        const int8_t* JXL_RESTRICT cm =
-            map.ConstRow(by / kColorTileDimInBlocks);
-        for (size_t bx = gx * kGroupDimInBlocks;
-             bx < xsize_blocks && bx < (gx + 1) * kGroupDimInBlocks; ++bx) {
-          if ((bx >> hshift) << hshift != bx) continue;
-          size_t base = (bx >> hshift) * kDCTBlockSize;
-          if (c == 1 || !enc_state->cparams.force_cfl_jpeg_recompression ||
-              !frame_header.chroma_subsampling.Is444()) {
-            for (size_t y = 0; y < 8; y++) {
-              for (size_t x = 0; x < 8; x++) {
-                block[x * 8 + y] = inputjpeg[base + y * 8 + x];
-              }
-            }
-          } else {
-            const int32_t scale =
-                ColorCorrelation::RatioJPEG(cm[bx / kColorTileDimInBlocks]);
-
-            for (size_t y = 0; y < 8; y++) {
-              for (size_t x = 0; x < 8; x++) {
-                int coeffpos = y * 8 + x;
-                int Y = inputjpegY[kDCTBlockSize * bx + coeffpos];
-                int QChroma = inputjpeg[kDCTBlockSize * bx + coeffpos];
-                // Fixed-point multiply of CfL scale with quant table ratio
-                // first, and Y value second.
-                int coeff_scale =
-                    (scale * scaled_qtable[kDCTBlockSize * c + coeffpos] +
-                     (1 << (kCFLFixedPointPrecision - 1))) >>
-                    kCFLFixedPointPrecision;
-                int cfl_factor =
-                    (Y * coeff_scale + (1 << (kCFLFixedPointPrecision - 1))) >>
-                    kCFLFixedPointPrecision;
-                int QCR = QChroma - cfl_factor;
-                block[x * 8 + y] =
-                    static_cast<int16_t>(Clamp1(-32768, QCR, 32767));
-              }
-            }
-          }
-          enc_state->progressive_splitter.SplitACCoefficients(
-              block, AcStrategy::FromRawStrategy(AcStrategyType::DCT), bx, by,
-              pass_coeffs);
-          for (size_t p = 0; p < num_passes; ++p) {
-            pass_coeffs[p] += kDCTBlockSize;
-          }
-        }
-      }
-    }
+    TranscodeJPEGGroup(*jpeg_data, frame_header, enc_state, jpeg_c_map,
+                       scaled_qtable, group_index, thread_group_coeffs[thread]);
 
     for (size_t p = 0; p < num_passes; ++p) {
       const int16_t* JXL_RESTRICT ac_rows[3] = {
@@ -1226,12 +1279,32 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
           thread_group_coeffs[thread][p]->PlaneRow(1, 0, 0).ptr16,
           thread_group_coeffs[thread][p]->PlaneRow(2, 0, 0).ptr16,
       };
+      std::vector<Token>& out_tokens =
+          use_streaming_ac ? thread_tokens[thread]
+                           : enc_state->passes[p].ac_tokens[group_index];
       JXL_RETURN_IF_ERROR(TokenizeCoefficients(
           &shared.coeff_orders[p * shared.coeff_order_size], rect, ac_rows,
           shared.ac_strategy, frame_header.chroma_subsampling,
-          &group_caches[thread].num_nzeroes,
-          &enc_state->passes[p].ac_tokens[group_index], shared.quant_dc,
+          &group_caches[thread].num_nzeroes, &out_tokens, shared.quant_dc,
           shared.raw_quant_field, shared.block_ctx_map));
+      if (use_streaming_ac) {
+        auto& histos = thread_histos[thread][p];
+        if (num_contexts == 1) {
+          for (const auto& token : out_tokens) {
+            uint32_t tok, nbits, bits;
+            uint_config.Encode(token.value, &tok, &nbits, &bits);
+            histos[0].Add(tok);
+          }
+        } else {
+          for (const auto& token : out_tokens) {
+            uint32_t tok, nbits, bits;
+            uint_config.Encode(token.value, &tok, &nbits, &bits);
+            JXL_DASSERT(token.context < num_contexts);
+            histos[token.context].Add(tok);
+          }
+        }
+        thread_total_tokens[thread][p] += out_tokens.size();
+      }
     }
     return true;
   };
@@ -1242,9 +1315,33 @@ Status ComputeJPEGTranscodingData(jpeg::JPEGData* jpeg_data,
 
   thread_group_coeffs.clear();
   group_caches.clear();
+  thread_tokens.clear();
   shared.num_histograms = 1;
   enc_state->histogram_idx.resize(frame_dim.num_groups, 0);
-  if (jpeg_data != nullptr) {
+
+  if (use_streaming_ac) {
+    streaming_jpeg_ac->jpeg_data = jpeg_data;
+    streaming_jpeg_ac->scaled_qtable = std::move(scaled_qtable);
+    streaming_jpeg_ac->jpeg_c_map = jpeg_c_map;
+    streaming_jpeg_ac->xsize_group = {xsize_group[0], xsize_group[1],
+                                      xsize_group[2]};
+    streaming_jpeg_ac->pass_histograms.resize(num_passes);
+    streaming_jpeg_ac->pass_total_tokens.assign(num_passes, 0);
+    for (size_t p = 0; p < num_passes; ++p) {
+      streaming_jpeg_ac->pass_histograms[p].resize(num_contexts);
+      for (size_t t = 0; t < thread_histos.size(); ++t) {
+        streaming_jpeg_ac->pass_total_tokens[p] += thread_total_tokens[t][p];
+        for (size_t ctx = 0; ctx < num_contexts; ++ctx) {
+          if (thread_histos[t][p][ctx].total_count > 0) {
+            streaming_jpeg_ac->pass_histograms[p][ctx].AddHistogram(
+                thread_histos[t][p][ctx]);
+          }
+        }
+        thread_histos[t][p].clear();
+        thread_histos[t][p].shrink_to_fit();
+      }
+    }
+  } else if (jpeg_data != nullptr) {
     for (auto& comp : jpeg_data->components) {
       comp.coeffs.clear();
       comp.coeffs.shrink_to_fit();
@@ -1388,7 +1485,8 @@ Status EncodeGlobalDCInfo(const PassesSharedState& shared, BitWriter* writer,
 // saves the histogram bitstreams in enc_state, the actual AC global bitstream
 // is written in OutputAcGlobal() function after all the groups are processed.
 Status EncodeGlobalACInfo(PassesEncoderState* enc_state, BitWriter* writer,
-                          ModularFrameEncoder* enc_modular, AuxOut* aux_out) {
+                          ModularFrameEncoder* enc_modular, AuxOut* aux_out,
+                          StreamingJpegAcState* streaming_jpeg_ac = nullptr) {
   PassesSharedState& shared = enc_state->shared;
   JxlMemoryManager* memory_manager = enc_state->memory_manager();
   JXL_RETURN_IF_ERROR(DequantMatricesEncode(memory_manager, shared.matrices,
@@ -1449,14 +1547,27 @@ Status EncodeGlobalACInfo(PassesEncoderState* enc_state, BitWriter* writer,
     }
     hist_params.streaming_mode = enc_state->streaming_mode;
     hist_params.initialize_global_state = enc_state->initialize_global_state;
-    JXL_ASSIGN_OR_RETURN(
-        size_t cost,
-        BuildAndEncodeHistograms(
-            memory_manager, hist_params,
-            num_histogram_groups * shared.block_ctx_map.NumACContexts(),
-            enc_state->passes[i].ac_tokens, &enc_state->passes[i].codes, writer,
-            LayerType::Ac, aux_out));
-    (void)cost;
+    if (streaming_jpeg_ac != nullptr && streaming_jpeg_ac->active()) {
+      JXL_ASSIGN_OR_RETURN(
+          size_t cost,
+          BuildAndEncodeHistogramsFromBuilder(
+              memory_manager, hist_params,
+              streaming_jpeg_ac->pass_histograms[i],
+              streaming_jpeg_ac->pass_total_tokens[i],
+              &enc_state->passes[i].codes, writer, LayerType::Ac, aux_out));
+      (void)cost;
+      streaming_jpeg_ac->pass_histograms[i].clear();
+      streaming_jpeg_ac->pass_histograms[i].shrink_to_fit();
+    } else {
+      JXL_ASSIGN_OR_RETURN(
+          size_t cost,
+          BuildAndEncodeHistograms(
+              memory_manager, hist_params,
+              num_histogram_groups * shared.block_ctx_map.NumACContexts(),
+              enc_state->passes[i].ac_tokens, &enc_state->passes[i].codes,
+              writer, LayerType::Ac, aux_out));
+      (void)cost;
+    }
   }
 
   return true;
@@ -1465,7 +1576,8 @@ Status EncodeGroups(const FrameHeader& frame_header,
                     PassesEncoderState* enc_state,
                     ModularFrameEncoder* enc_modular, ThreadPool* pool,
                     std::vector<std::unique_ptr<BitWriter>>* group_codes,
-                    AuxOut* aux_out) {
+                    AuxOut* aux_out,
+                    StreamingJpegAcState* streaming_jpeg_ac = nullptr) {
   const PassesSharedState& shared = enc_state->shared;
   JxlMemoryManager* memory_manager = shared.memory_manager;
   const FrameDimensions& frame_dim = shared.frame_dim;
@@ -1592,8 +1704,37 @@ Status EncodeGroups(const FrameHeader& frame_header,
   }
   if (frame_header.encoding == FrameEncoding::kVarDCT) {
     JXL_RETURN_IF_ERROR(EncodeGlobalACInfo(
-        enc_state, get_output(global_ac_index), enc_modular, aux_out));
+        enc_state, get_output(global_ac_index), enc_modular, aux_out,
+        streaming_jpeg_ac));
   }
+
+  const bool use_streaming_jpeg_ac =
+      streaming_jpeg_ac != nullptr && streaming_jpeg_ac->active();
+  std::vector<EncCache> jpeg_group_caches;
+  std::vector<std::vector<std::unique_ptr<ACImageT<int16_t>>>>
+      jpeg_thread_group_coeffs;
+  std::vector<std::vector<Token>> jpeg_thread_tokens;
+  auto process_group_init = [&](const size_t num_threads) -> Status {
+    JXL_RETURN_IF_ERROR(resize_aux_outs(num_threads));
+    if (use_streaming_jpeg_ac) {
+      jpeg_group_caches.resize(num_threads);
+      jpeg_thread_group_coeffs.resize(num_threads);
+      jpeg_thread_tokens.resize(num_threads);
+      for (size_t t = 0; t < num_threads; ++t) {
+        jpeg_thread_group_coeffs[t].resize(num_passes);
+        for (size_t p = 0; p < num_passes; ++p) {
+          JXL_ASSIGN_OR_RETURN(
+              jpeg_thread_group_coeffs[t][p],
+              ACImageT<int16_t>::Make(memory_manager,
+                                      streaming_jpeg_ac->xsize_group[0],
+                                      streaming_jpeg_ac->xsize_group[1],
+                                      streaming_jpeg_ac->xsize_group[2], 1));
+          jpeg_thread_group_coeffs[t][p]->ZeroFill();
+        }
+      }
+    }
+    return true;
+  };
 
   const auto process_group = [&](const uint32_t group_index,
                                  const size_t thread) -> Status {
@@ -1605,15 +1746,43 @@ Status EncodeGroups(const FrameHeader& frame_header,
                   enc_state->dc_group_index, group_index, shared.frame_dim)
             : group_index;
 
+    Rect rect;
+    if (use_streaming_jpeg_ac) {
+      JXL_RETURN_IF_ERROR(jpeg_group_caches[thread].InitOnce(memory_manager));
+      rect = shared.frame_dim.BlockGroupRect(group_index);
+      TranscodeJPEGGroup(*streaming_jpeg_ac->jpeg_data, frame_header, enc_state,
+                         streaming_jpeg_ac->jpeg_c_map,
+                         streaming_jpeg_ac->scaled_qtable, group_index,
+                         jpeg_thread_group_coeffs[thread]);
+    }
+
     for (size_t i = 0; i < num_passes; i++) {
       JXL_DEBUG_V(2, "Encoding AC group %u [abs %" PRIuS "] pass %" PRIuS,
                   group_index, ac_group_id, i);
       if (frame_header.encoding == FrameEncoding::kVarDCT) {
-        JXL_RETURN_IF_ERROR(EncodeGroupTokenizedCoefficients(
-            group_index, i, enc_state->histogram_idx[group_index], *enc_state,
-            ac_group_code(i, group_index), my_aux_out));
-        std::vector<Token>().swap(
-            enc_state->passes[i].ac_tokens[group_index]);
+        if (use_streaming_jpeg_ac) {
+          const int16_t* JXL_RESTRICT ac_rows[3] = {
+              jpeg_thread_group_coeffs[thread][i]->PlaneRow(0, 0, 0).ptr16,
+              jpeg_thread_group_coeffs[thread][i]->PlaneRow(1, 0, 0).ptr16,
+              jpeg_thread_group_coeffs[thread][i]->PlaneRow(2, 0, 0).ptr16,
+          };
+          JXL_RETURN_IF_ERROR(TokenizeCoefficients(
+              &shared.coeff_orders[i * shared.coeff_order_size], rect, ac_rows,
+              shared.ac_strategy, frame_header.chroma_subsampling,
+              &jpeg_group_caches[thread].num_nzeroes,
+              &jpeg_thread_tokens[thread], shared.quant_dc,
+              shared.raw_quant_field, shared.block_ctx_map));
+          JXL_RETURN_IF_ERROR(EncodeGroupTokenizedCoefficients(
+              jpeg_thread_tokens[thread], i,
+              enc_state->histogram_idx[group_index], *enc_state,
+              ac_group_code(i, group_index), my_aux_out));
+        } else {
+          JXL_RETURN_IF_ERROR(EncodeGroupTokenizedCoefficients(
+              group_index, i, enc_state->histogram_idx[group_index], *enc_state,
+              ac_group_code(i, group_index), my_aux_out));
+          std::vector<Token>().swap(
+              enc_state->passes[i].ac_tokens[group_index]);
+        }
       }
       // Write all modular encoded data (color?, alpha, depth, extra channels)
       JXL_RETURN_IF_ERROR(enc_modular->EncodeStream(
@@ -1635,8 +1804,11 @@ Status EncodeGroups(const FrameHeader& frame_header,
     }
     return true;
   };
-  JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, num_groups, resize_aux_outs,
+  JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, num_groups, process_group_init,
                                 process_group, "EncodeGroupCoefficients"));
+  jpeg_thread_group_coeffs.clear();
+  jpeg_group_caches.clear();
+  jpeg_thread_tokens.clear();
   // Resizing aux_outs to 0 also Assimilates the array.
   static_cast<void>(resize_aux_outs(0));
 
@@ -1826,14 +1998,29 @@ Status ComputeEncodingData(
     group_rect = Rect(color);
   }
 
+  StreamingJpegAcState streaming_jpeg_ac;
+  auto release_vardct_maps = [&]() {
+    shared.ac_strategy = AcStrategyImage();
+    shared.raw_quant_field = ImageI();
+    shared.epf_sharpness = ImageB();
+    shared.quant_dc = ImageB();
+    shared.cmap.ytox_map = ImageSB();
+    shared.cmap.ytob_map = ImageSB();
+  };
   if (frame_header.encoding == FrameEncoding::kVarDCT) {
     enc_state.passes.resize(enc_state.progressive_splitter.GetNumPasses());
-    for (PassesEncoderState::PassData& pass : enc_state.passes) {
-      pass.ac_tokens.resize(shared.frame_dim.num_groups);
+    const bool use_streaming_jpeg_ac =
+        jpeg_data != nullptr && cparams.speed_tier > SpeedTier::kTortoise &&
+        !IsANSFuzzerFriendly();
+    if (!use_streaming_jpeg_ac) {
+      for (PassesEncoderState::PassData& pass : enc_state.passes) {
+        pass.ac_tokens.resize(shared.frame_dim.num_groups);
+      }
     }
     if (jpeg_data) {
       JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
-          jpeg_data, frame_header, pool, &enc_modular, &enc_state));
+          jpeg_data, frame_header, pool, &enc_modular, &enc_state,
+          use_streaming_jpeg_ac ? &streaming_jpeg_ac : nullptr));
     } else {
       JXL_RETURN_IF_ERROR(ComputeVarDCTEncodingData(
           frame_header, linear, &color, group_rect, cms, pool, &enc_modular,
@@ -1850,6 +2037,9 @@ Status ComputeEncodingData(
       JXL_RETURN_IF_ERROR(
           TokenizeAllCoefficients(frame_header, pool, &enc_state));
       enc_state.coeffs.clear();
+    }
+    if (!streaming_jpeg_ac.active()) {
+      release_vardct_maps();
     }
   }
 
@@ -1883,7 +2073,16 @@ Status ComputeEncodingData(
   }
 
   JXL_RETURN_IF_ERROR(EncodeGroups(frame_header, &enc_state, &enc_modular, pool,
-                                   group_codes, aux_out));
+                                   group_codes, aux_out, &streaming_jpeg_ac));
+  if (streaming_jpeg_ac.active()) {
+    release_vardct_maps();
+    if (jpeg_data != nullptr) {
+      for (auto& comp : jpeg_data->components) {
+        comp.coeffs.clear();
+        comp.coeffs.shrink_to_fit();
+      }
+    }
+  }
   for (auto& pass : enc_state.passes) {
     pass.ac_tokens.clear();
     pass.ac_tokens.shrink_to_fit();
@@ -2248,6 +2447,12 @@ JXL_NOINLINE Status EncodeFrameStreaming(
                                       cparams, enc_state->progressive_splitter,
                                       frame_info, jpeg_data.get(), true,
                                       &frame_header));
+  if (jpeg_data != nullptr) {
+    jpeg_data->app_data.clear();
+    jpeg_data->app_data.shrink_to_fit();
+    jpeg_data->marker_order.clear();
+    jpeg_data->marker_order.shrink_to_fit();
+  }
   const size_t num_passes = enc_state->progressive_splitter.GetNumPasses();
   JXL_ASSIGN_OR_RETURN(
       auto enc_modular,
@@ -2511,6 +2716,12 @@ Status EncodeFrameOneShot(JxlMemoryManager* memory_manager,
                                       cparams, enc_state->progressive_splitter,
                                       frame_info, jpeg_data.get(), false,
                                       &frame_header));
+  if (jpeg_data != nullptr) {
+    jpeg_data->app_data.clear();
+    jpeg_data->app_data.shrink_to_fit();
+    jpeg_data->marker_order.clear();
+    jpeg_data->marker_order.shrink_to_fit();
+  }
   const size_t num_passes = enc_state->progressive_splitter.GetNumPasses();
   JXL_ASSIGN_OR_RETURN(auto enc_modular,
                        ModularFrameEncoder::Create(memory_manager, frame_header,

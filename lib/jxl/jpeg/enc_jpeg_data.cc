@@ -358,6 +358,7 @@ Status EncodeJPEGData(JxlMemoryManager* memory_manager, JPEGData& jpeg_data,
   JXL_RETURN_IF_ERROR(br_append(jpeg_data.tail_data, /*last=*/true));
   BrotliEncoderDestroyInstance(brotli_enc);
   bytes->resize(initial_size + enc_size);
+  bytes->shrink_to_fit();
   return true;
 }
 

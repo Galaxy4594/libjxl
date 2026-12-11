@@ -1127,6 +1127,104 @@ Status EncodeHistograms(const EntropyEncodingData& codes, BitWriter* writer,
       /*finished_histogram=*/true);
 }
 
+StatusOr<size_t> BuildAndEncodeHistogramsFromBuilder(
+    JxlMemoryManager* memory_manager, const HistogramParams& params,
+    std::vector<Histogram>& builder, size_t total_tokens,
+    EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
+    AuxOut* aux_out) {
+  JXL_ENSURE(params.lz77_method == HistogramParams::LZ77Method::kNone);
+  JXL_ENSURE(params.uint_method != HistogramParams::HybridUintMethod::kBest &&
+             params.uint_method != HistogramParams::HybridUintMethod::kFast);
+  JXL_ENSURE(!ans_fuzzer_friendly_);
+  const size_t num_contexts = builder.size();
+  codes->lz77.nonserialized_distance_context = num_contexts;
+  codes->lz77.min_symbol = params.force_huffman ? 512 : 224;
+  codes->lz77.enabled = false;
+
+  size_t cost = 0;
+  const size_t max_contexts = std::min(num_contexts, kClustersLimit);
+  const std::vector<std::vector<Token>> empty_tokens;
+  const auto& body = [&]() -> Status {
+    if (writer) {
+      JXL_RETURN_IF_ERROR(Bundle::Write(codes->lz77, writer, layer, aux_out));
+    } else {
+      size_t ebits, bits;
+      JXL_RETURN_IF_ERROR(Bundle::CanEncode(codes->lz77, &ebits, &bits));
+      cost += bits;
+    }
+
+    if (params.add_missing_symbols) {
+      for (size_t c = 0; c < num_contexts; ++c) {
+        for (int symbol = 0; symbol < ANS_MAX_ALPHABET_SIZE; ++symbol) {
+          builder[c].Add(symbol);
+        }
+      }
+    }
+
+    if (params.initialize_global_state) {
+      bool use_prefix_code =
+          params.force_huffman || total_tokens < 100 ||
+          params.clustering == HistogramParams::ClusteringType::kFastest;
+      if (!use_prefix_code) {
+        bool all_singleton = true;
+        for (size_t i = 0; i < num_contexts; i++) {
+          if (builder[i].ShannonEntropy() >= 1e-5) {
+            all_singleton = false;
+          }
+        }
+        if (all_singleton) {
+          use_prefix_code = true;
+        }
+      }
+      codes->use_prefix_code = use_prefix_code;
+    }
+
+    if (params.add_fixed_histograms) {
+      const size_t alphabet_size = ANS_MAX_ALPHABET_SIZE;
+      codes->log_alpha_size = 8;
+      JXL_ENSURE(alphabet_size == 1u << codes->log_alpha_size);
+      static_assert(ANS_MAX_ALPHABET_SIZE <= ANS_TAB_SIZE,
+                    "Alphabet does not fit table");
+      codes->encoding_info.emplace_back();
+      codes->encoding_info.back().resize(alphabet_size);
+      codes->encoded_histograms.emplace_back(memory_manager);
+      BitWriter* histo_writer = &codes->encoded_histograms.back();
+      JXL_RETURN_IF_ERROR(histo_writer->WithMaxBits(
+          256 + alphabet_size * 24, LayerType::Header, nullptr,
+          [&]() -> Status {
+            JXL_ASSIGN_OR_RETURN(
+                size_t ans_cost,
+                codes->BuildAndStoreANSEncodingData(
+                    memory_manager, params.ans_histogram_strategy,
+                    Histogram::Flat(alphabet_size, ANS_TAB_SIZE),
+                    histo_writer));
+            (void)ans_cost;
+            return true;
+          }));
+    }
+
+    JXL_ASSIGN_OR_RETURN(
+        size_t entropy_bits,
+        codes->BuildAndStoreEntropyCodes(memory_manager, params, empty_tokens,
+                                         builder, writer, layer, aux_out));
+    cost += entropy_bits;
+    return true;
+  };
+  if (writer) {
+    JXL_RETURN_IF_ERROR(writer->WithMaxBits(
+        128 + num_contexts * 40 + max_contexts * 96, layer, aux_out, body,
+        /*finished_histogram=*/true));
+  } else {
+    JXL_RETURN_IF_ERROR(body());
+  }
+
+  if (aux_out != nullptr) {
+    aux_out->layer(layer).num_clustered_histograms +=
+        codes->encoding_info.size();
+  }
+  return cost;
+}
+
 StatusOr<size_t> BuildAndEncodeHistograms(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
     size_t num_contexts, std::vector<std::vector<Token>>& tokens,
@@ -1457,6 +1555,8 @@ void SetANSFuzzerFriendly(bool ans_fuzzer_friendly) {
   ans_fuzzer_friendly_ = ans_fuzzer_friendly;
 #endif
 }
+
+bool IsANSFuzzerFriendly() { return ans_fuzzer_friendly_; }
 
 HistogramParams HistogramParams::ForModular(
     const CompressParams& cparams,

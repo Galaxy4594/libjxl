@@ -146,9 +146,14 @@ bool ReadCompressedOutput(JxlEncoder* enc, std::vector<uint8_t>* compressed) {
   return true;
 }
 
-bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
-                    const std::vector<uint8_t>* jpeg_bytes,
-                    std::vector<uint8_t>* compressed) {
+namespace {
+
+bool EncodeImageJXLInternal(const JXLCompressParams& params,
+                            const PackedPixelFile& ppf,
+                            PackedPixelFile* ppf_mut,
+                            const std::vector<uint8_t>* jpeg_bytes,
+                            std::vector<uint8_t>* jpeg_bytes_mut,
+                            std::vector<uint8_t>* compressed) {
   auto encoder = JxlEncoderMake(params.memory_manager);
   JxlEncoder* enc = encoder.get();
 
@@ -252,6 +257,10 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
       }
       return false;
     }
+    if (jpeg_bytes_mut != nullptr) {
+      jpeg_bytes_mut->clear();
+      jpeg_bytes_mut->shrink_to_fit();
+    }
   } else {
     size_t num_alpha_channels = 0;  // Adjusted below.
     JxlBasicInfo basic_info = ppf.info;
@@ -315,6 +324,12 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
         fprintf(stderr, "JxlEncoderSetICCProfile() failed.\n");
         return false;
       }
+      if (ppf_mut != nullptr) {
+        ppf_mut->icc.clear();
+        ppf_mut->icc.shrink_to_fit();
+        ppf_mut->orig_icc.clear();
+        ppf_mut->orig_icc.shrink_to_fit();
+      }
     } else {
       if (JXL_ENC_SUCCESS !=
           JxlEncoderSetColorEncoding(enc, &ppf.color_encoding)) {
@@ -356,6 +371,18 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
         }
       }
       JxlEncoderCloseBoxes(enc);
+      if (ppf_mut != nullptr) {
+        ppf_mut->metadata.exif.clear();
+        ppf_mut->metadata.exif.shrink_to_fit();
+        ppf_mut->metadata.xmp.clear();
+        ppf_mut->metadata.xmp.shrink_to_fit();
+        ppf_mut->metadata.jumbf.clear();
+        ppf_mut->metadata.jumbf.shrink_to_fit();
+        ppf_mut->metadata.iptc.clear();
+        ppf_mut->metadata.iptc.shrink_to_fit();
+        ppf_mut->metadata.jhgm.clear();
+        ppf_mut->metadata.jhgm.shrink_to_fit();
+      }
     }
 
     for (size_t num_frame = 0; num_frame < ppf.frames.size(); ++num_frame) {
@@ -387,6 +414,10 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
         }
       }
     }
+    if (ppf_mut != nullptr) {
+      ppf_mut->frames.clear();
+      ppf_mut->frames.shrink_to_fit();
+    }
     for (size_t fi = 0; fi < ppf.chunked_frames.size(); ++fi) {
       ChunkedPackedFrame& chunked_frame = ppf.chunked_frames[fi];
       size_t num_interleaved_alpha =
@@ -414,6 +445,22 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
     return false;
   }
   return true;
+}
+
+}  // namespace
+
+bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
+                    const std::vector<uint8_t>* jpeg_bytes,
+                    std::vector<uint8_t>* compressed) {
+  return EncodeImageJXLInternal(params, ppf, /*ppf_mut=*/nullptr, jpeg_bytes,
+                                /*jpeg_bytes_mut=*/nullptr, compressed);
+}
+
+bool EncodeImageJXL(const JXLCompressParams& params, PackedPixelFile* ppf,
+                    std::vector<uint8_t>* jpeg_bytes,
+                    std::vector<uint8_t>* compressed) {
+  return EncodeImageJXLInternal(params, *ppf, ppf, jpeg_bytes, jpeg_bytes,
+                                compressed);
 }
 
 }  // namespace extras

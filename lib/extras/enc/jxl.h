@@ -103,6 +103,12 @@ bool EncodeImageJXL(const JXLCompressParams& params, const PackedPixelFile& ppf,
                     const std::vector<uint8_t>* jpeg_bytes,
                     std::vector<uint8_t>* compressed);
 
+// Same as above, but releases input buffers in `ppf` and `jpeg_bytes` once
+// queued into the encoder to reduce peak memory usage.
+bool EncodeImageJXL(const JXLCompressParams& params, PackedPixelFile* ppf,
+                    std::vector<uint8_t>* jpeg_bytes,
+                    std::vector<uint8_t>* compressed);
+
 }  // namespace extras
 }  // namespace jxl
 

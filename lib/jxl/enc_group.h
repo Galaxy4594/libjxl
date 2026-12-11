@@ -7,6 +7,7 @@
 #define LIB_JXL_ENC_GROUP_H_
 
 #include <cstddef>
+#include <vector>
 
 #include "lib/jxl/base/rect.h"
 #include "lib/jxl/base/status.h"
@@ -17,10 +18,16 @@ namespace jxl {
 
 struct AuxOut;
 struct PassesEncoderState;
+struct Token;
 
 // Fills DC
 Status ComputeCoefficients(size_t group_idx, PassesEncoderState* enc_state,
                            const Image3F& opsin, const Rect& rect, Image3F* dc);
+
+Status EncodeGroupTokenizedCoefficients(const std::vector<Token>& tokens,
+                                        size_t pass_idx, size_t histogram_idx,
+                                        const PassesEncoderState& enc_state,
+                                        BitWriter* writer, AuxOut* aux_out);
 
 Status EncodeGroupTokenizedCoefficients(size_t group_idx, size_t pass_idx,
                                         size_t histogram_idx,
